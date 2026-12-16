@@ -15,11 +15,52 @@ pub(crate) fn progress(
     Ok(())
 }
 
+// T3 creates its own worktree at this exact SHA. Keep the user's HEAD,
+// index, FETCH_HEAD and remote-tracking branches independent of the worker.
+fn target(c: &Config) -> Result<String> {
+    if !c.auto_merge {
+        return git::head(&c.repo, &c.branch);
+    }
+    let (_, url) = publish::destination(c)?;
+    ensure!(
+        git::git(&c.repo, &["ls-remote", "--get-url", &url])?.trim() == url,
+        "Unexpected Git URL rewrite"
+    );
+    fetch_target(&c.repo, &url, &c.branch)
+}
+
+fn fetch_target(repo: &Path, url: &str, branch: &str) -> Result<String> {
+    let reference = format!("refs/heads/{branch}");
+    git::git(repo, &["check-ref-format", &reference])?;
+    let private = format!("refs/stoke/base/{branch}");
+    publish::call(
+        repo,
+        "git",
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            url,
+            &format!("+{reference}:{private}"),
+        ],
+        "",
+        "Fetching the project branch",
+    )?;
+    Ok(git::git(
+        repo,
+        &["rev-parse", "--verify", &format!("{private}^{{commit}}")],
+    )?
+    .trim()
+    .into())
+}
+
 pub fn scout(c: &Config, d: &Shared) -> Result<()> {
     if d.lock().unwrap().next > Utc::now() || Work::load(c)?.paused {
         return Ok(());
     }
-    let base = git::head(&c.repo, &c.branch)?;
+    let base = target(c)?;
     discover_with(c, d, |prior, goal, google| {
         let dir = git::checkout(&c.repo, &base)?;
         agents::discover(dir.path(), prior, google, goal, &c.available)
@@ -139,6 +180,10 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
         "This task requires a project policy that is no longer available"
     );
     if item.stage == Stage::Apply {
+        ensure!(
+            !c.auto_merge,
+            "Local Apply is disabled for GitHub merge projects"
+        );
         ensure!(item.scope_verified(), "Task or patch changed after review");
         ensure!(item.base == base, "Target changed. Rechecking the patch.");
         progress(c, d, item.id(), item.title(), "apply", "")?;
@@ -212,6 +257,27 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
     item.resolution = None;
     progress(c, d, item.id(), item.title(), "testing", "")?;
     item.order.as_object_mut().unwrap().remove("measurement");
+    if c.auto_merge && item.base != base {
+        // Reconstruct a clean three-way result in isolation. Conflicts fall
+        // through to the bounded T3 repair path, never a partial application.
+        let tmp = git::checkout(repo, base)?;
+        if git::run(
+            tmp.path(),
+            None,
+            &["apply", "--3way", "--index", "-"],
+            &item.patch,
+        )
+        .is_ok()
+        {
+            let (patch, paths) = git::diff(tmp.path(), base, &policy)?;
+            ensure!(
+                !patch.is_empty() && paths == item.files,
+                "Rebased patch changed scope or is already present"
+            );
+            item.patch = patch;
+            item.adapted = true;
+        }
+    }
     let (tree, files, measurement) = git::tested_tree(repo, base, &item.patch, &policy)?;
     item.files = files;
     if policy.focus != "validation" {
@@ -292,12 +358,29 @@ fn advance(c: &Config, d: &Shared, mut item: Item, base: &str) -> Result<()> {
 }
 
 pub fn tick(c: &Config, d: &Shared) -> Result<()> {
-    let base = git::head(&c.repo, &c.branch)?;
+    if c.auto_merge {
+        let mut db = d.lock().unwrap();
+        if reports::collect(c, &mut db)? {
+            c.save(&db)?;
+        }
+        let now = Utc::now();
+        // Give a newly opened PR its first merge check before launching
+        // another long task against a tip that is about to change.
+        let settling = db.items.iter().any(|i| publish::settling(c, i));
+        if Work::load(c)?.paused
+            || ((settling || next_job(&db, false, now).is_none())
+                && !db.items.iter().any(|i| publish::due(c, i, now)))
+        {
+            return Ok(());
+        }
+    }
+    let base = target(c)?;
     let job = {
         let mut db = d.lock().unwrap();
         let mut changed = reports::collect(c, &mut db)?;
         for i in &mut db.items {
             if matches!(i.stage, Stage::Ready | Stage::Apply)
+                && !publish::pending(c, i)
                 && (i.base != base || !i.scope_verified())
             {
                 if let Some(commit) = git::landed(&c.repo, &base, &i.source)? {
@@ -326,7 +409,7 @@ pub fn tick(c: &Config, d: &Shared) -> Result<()> {
             drop(db);
             return publish::process(c, d, i);
         }
-        if !paused && Utc::now() >= db.next_overlap_check {
+        if !c.auto_merge && !paused && Utc::now() >= db.next_overlap_check {
             db.next_overlap_check = Utc::now() + chrono::Duration::seconds(45);
             changed |= reconcile::schedule(c, &mut db, &base);
         }
@@ -419,6 +502,50 @@ fn next_job(db: &Db, paused: bool, now: DateTime<Utc>) -> Option<usize> {
 mod tests {
     use super::*;
     #[test]
+    fn remote_target_preserves_local_state_and_is_available_to_verification() -> Result<()> {
+        use git::git;
+        let remote = tempfile::tempdir()?;
+        let local = tempfile::tempdir()?;
+        for root in [remote.path(), local.path()] {
+            git(root, &["init", "-q", "-b", "main"])?;
+            git(root, &["config", "user.email", "test@example.invalid"])?;
+            git(root, &["config", "user.name", "Test"])?;
+            fs::write(
+                root.join("file"),
+                if root == local.path() {
+                    "local"
+                } else {
+                    "upstream"
+                },
+            )?;
+            git(root, &["add", "file"])?;
+            git(root, &["commit", "-qm", "base"])?;
+        }
+        let dir = local.path();
+        let before = git::head(dir, "main")?;
+        fs::write(dir.join("file"), "staged")?;
+        git(dir, &["add", "file"])?;
+        fs::write(dir.join("file"), "unsaved")?;
+        fs::write(dir.join(".git/FETCH_HEAD"), "keep")?;
+        for n in 0..2 {
+            let base = fetch_target(dir, remote.path().to_str().unwrap(), "main")?;
+            assert_eq!(base, git::head(remote.path(), "main")?);
+            let copy = git::checkout(dir, &base)?;
+            assert_eq!(fs::read_to_string(copy.path().join("file"))?, "upstream");
+            assert_eq!(git::head(dir, "main")?, before);
+            assert_eq!(git(dir, &["show", ":file"])?, "staged");
+            assert_eq!(fs::read_to_string(dir.join("file"))?, "unsaved");
+            assert_eq!(fs::read_to_string(dir.join(".git/FETCH_HEAD"))?, "keep");
+            git(
+                remote.path(),
+                &["commit", "--allow-empty", "-qm", &format!("next {n}")],
+            )?;
+        }
+        assert!(fetch_target(dir, remote.path().to_str().unwrap(), "missing").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn parked_approvals_yield_to_work_but_not_an_independent_scan() {
         let now = Utc::now();
         let mut parked = Item::new("waiting", "waiting", String::new());
@@ -496,6 +623,7 @@ mod tests {
             port: 4030,
             gemini_discovery: false,
             auto_pr: None,
+            auto_merge: false,
             t3_bridge: PathBuf::new(),
             available: settings::defaults(),
         };

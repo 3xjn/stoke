@@ -96,6 +96,14 @@ pub fn checkout(repo: &Path, head: &str) -> Result<TempDir> {
             ".",
         ],
     )?;
+    // The GitHub tip may only be referenced by Stoke's private ref, which
+    // a regular clone does not copy. Fetch exactly that commit from the local source.
+    if git(dir.path(), &["cat-file", "-e", head]).is_err() {
+        git(
+            dir.path(),
+            &["fetch", "--quiet", "--no-tags", "origin", head],
+        )?;
+    }
     git(dir.path(), &["checkout", "--detach", "--quiet", head])?;
     git(dir.path(), &["remote", "remove", "origin"])?;
     ensure!(

@@ -51,13 +51,21 @@ Projects start in local mode. To publish new fixes for a particular project, ins
 
 1. Run `stoke drain` and wait for the service to exit.
 2. Add `"auto_pr": "owner/repository"` to that project's object in `~/.config/stoke/config.projects.json`. For a standalone worker use its config.json instead. Replace the example with the exact GitHub repository for the checkout's origin.
-3. Restart Stoke. Remove the field and restart to disable publishing.
+3. Restart Stoke. Remove both `auto_pr` and `auto_merge` and restart to disable publishing.
 
-Only tasks added while publishing is enabled qualify. Existing Inbox entries stay local. Each new verified fix gets a separate `stoke/fix-?` branch and a PR against the configured branch. **View PR** opens the result in T3. Review and merge on GitHub. **Apply** remains an independent local commit, so avoid doing both for the same fix.
+Only tasks added while publishing is enabled qualify. Existing Inbox entries stay local. Each new verified fix gets a separate `stoke/fix-?` branch and a PR against the configured branch. **View PR** opens the result in T3. By default you review and merge on GitHub. In that mode **Apply** remains an independent local commit, so avoid doing both for the same fix.
 
 Stoke builds from GitHub's branch and sends the original patch. It excludes local commits, uncommitted edits and conflict resolutions. If the GitHub base differs, Stoke repeats verification and independent review there, which can use additional quota. The patch, changed file names and a title become visible to everyone with repository access. GitHub Actions may run.
 
 If publication fails, Inbox shows the reason. Stoke retries after five and then ten minutes, checking for the existing PR first. It never replaces an existing branch. A failed PR request can leave the new branch on GitHub. Local Apply stays available after a failed attempt.
+
+### Merge verified fixes automatically
+
+Set `"auto_merge": true` alongside `"auto_pr": "owner/repository"` for a trusted project and restart Stoke. The default remains off. This grants Stoke permission to merge reviewed changes on that repository. Existing cards enrolled for PRs can also qualify. Previously applied local commits are never bulk-pushed.
+
+Stoke fetches the configured GitHub branch into a private Git ref and starts discovery, T3 worktrees and verification from that commit. Your local branch, index and files stay put. Local Apply and reconciliation with personal edits are disabled in this mode. If the base moves, Stoke tries a three-way application in a disposable checkout, then sends unresolved conflicts through the normal bounded repair and review process.
+
+Stoke checks the PR destination, exact reviewed head and tree, base, review requirements and reported CI before merging. Repositories without CI rely on Stoke's tests and independent review. GitHub checks the head atomically. For protection against the base changing between the final read and merge, configure a branch rule requiring up-to-date branches. Stoke does not bypass branch rules.
 
 ## Board
 

@@ -3,6 +3,8 @@ use super::*;
 use git::git;
 use std::io::{Read, Seek};
 use tempfile::TempDir;
+mod merge;
+use merge::{Outcome, Pull};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Approval {
@@ -11,6 +13,10 @@ pub struct Approval {
     tree: String,
     attempts: u8,
     retry_at: DateTime<Utc>,
+    #[serde(default)]
+    pull: Option<Pull>,
+    #[serde(default)]
+    initial_wait: bool,
 }
 
 pub fn approve(c: &Config, i: &mut Item, tree: String) {
@@ -26,6 +32,8 @@ pub fn approve(c: &Config, i: &mut Item, tree: String) {
         tree,
         attempts: 0,
         retry_at: Utc::now(),
+        pull: None,
+        initial_wait: false,
     });
     i.order.as_object_mut().unwrap().remove("pullRequest");
 }
@@ -40,12 +48,27 @@ pub fn due(c: &Config, i: &Item, now: DateTime<Utc>) -> bool {
             .is_some_and(|p| p.base == i.base && p.attempts < 3 && p.retry_at <= now)
 }
 
+pub fn pending(c: &Config, i: &Item) -> bool {
+    c.auto_merge
+        && i.stage == Stage::Ready
+        && i.publish_to.is_some()
+        && i.publish_to == c.auto_pr
+        && i.scope_verified()
+        && i.publication
+            .as_ref()
+            .is_some_and(|a| a.pull.is_some() && a.attempts < 3)
+}
+
+pub fn settling(c: &Config, i: &Item) -> bool {
+    pending(c, i) && i.publication.as_ref().is_some_and(|a| a.initial_wait)
+}
+
 pub fn busy(c: &Config, i: &Item) -> bool {
     i.order["pullRequest"]["status"] == "publishing"
         || (due(c, i, Utc::now()) && Work::load(c).is_ok_and(|w| !w.paused))
 }
 
-fn destination(c: &Config) -> Result<(&str, String)> {
+pub(crate) fn destination(c: &Config) -> Result<(&str, String)> {
     let repo = c.auto_pr.as_deref().context("Auto PR disabled")?;
     let pattern = regex::Regex::new(r"^[A-Za-z0-9][-A-Za-z0-9]*/[A-Za-z0-9_.-]+$")?;
     ensure!(
@@ -69,7 +92,13 @@ fn destination(c: &Config) -> Result<(&str, String)> {
 }
 
 // Bound network calls and keep authentication diagnostics out of the Inbox.
-fn call(dir: &Path, tool: &str, args: &[&str], input: &str, label: &str) -> Result<String> {
+pub(crate) fn call(
+    dir: &Path,
+    tool: &str,
+    args: &[&str],
+    input: &str,
+    label: &str,
+) -> Result<String> {
     let mut cmd = agents::command(dir, tool);
     let mut out = tempfile::tempfile()?;
     cmd.args(args)
@@ -255,13 +284,68 @@ fn link(repo: &str, base: &str, pr: &V, expected: Option<&str>) -> Result<String
     Ok(format!("https://github.com/{repo}/pull/{number}"))
 }
 
-fn publish(c: &Config, i: &Item) -> Result<String> {
+fn enabled(c: &Config, repo: &str) -> Result<()> {
+    ensure!(
+        !Work::load(c)?.paused && !c.state.join("drain").exists() && destination(c)?.0 == repo,
+        "Publishing paused or destination changed"
+    );
+    Ok(())
+}
+
+fn base_matches(root: &Path, url: &str, branch: &str, expected: &str) -> Result<bool> {
+    let reference = format!("refs/heads/{branch}");
+    let tip = call(
+        root,
+        "git",
+        &["ls-remote", "--refs", url, &reference],
+        "",
+        "Confirming GitHub base",
+    )?;
+    let (sha, name) = tip.split_once('\t').context("GitHub branch unavailable")?;
+    ensure!(name == reference, "Unexpected GitHub branch");
+    Ok(sha == expected)
+}
+
+fn branch_name(i: &Item, approval: &Approval, auto_merge: bool) -> String {
+    let key = if auto_merge {
+        digest(&json!([i.source, approval.base, approval.patch]).to_string())
+    } else {
+        digest(&i.source)
+    };
+    format!("stoke/fix-{}", &key[..20])
+}
+
+fn receipt(c: &Config, repo: &str, pr: &V, expected: Option<&str>) -> Result<Outcome> {
+    let url = link(repo, &c.branch, pr, expected)?;
+    if !c.auto_merge {
+        return Ok(Outcome::Open(url));
+    }
+    Ok(Outcome::Wait(
+        Pull {
+            number: pr["number"].as_u64().context("Missing PR number")?,
+            head: pr["head"].as_str().context("Missing PR commit")?.into(),
+        },
+        "Waiting for GitHub to register checks.",
+    ))
+}
+
+fn publish(c: &Config, i: &Item) -> Result<Outcome> {
     let (repo, url) = destination(c)?;
     let approval = i.publication.as_ref().context("Missing approval")?;
-    let branch = format!("stoke/fix-{}", &digest(&i.source)[..20]);
+    ensure!(
+        approval.base == i.base && approval.patch == digest(&i.patch),
+        "Approval changed"
+    );
+    let branch = branch_name(i, approval, c.auto_merge);
     let owner = repo.split_once('/').unwrap().0;
     let endpoint = format!("repos/{repo}/pulls");
     let dir = tempfile::tempdir()?;
+    if let Some(pull) = &approval.pull {
+        if !c.auto_merge {
+            return Ok(Outcome::Open(pull.url(repo)));
+        }
+        return merge::poll(c, dir.path(), repo, &url, &branch, pull, approval);
+    }
     let existing = api(
         dir.path(),
         &format!("{endpoint}?state=all&head={owner}:{branch}"),
@@ -272,43 +356,44 @@ fn publish(c: &Config, i: &Item) -> Result<String> {
         .context("Invalid GitHub response")?
         .first()
     {
-        return link(repo, &c.branch, pr, None);
+        return receipt(c, repo, pr, None);
     }
     let (remote, base) = remote_base(&url, &c.branch)?;
+    if c.auto_merge && base != approval.base {
+        return Ok(Outcome::Stale);
+    }
     let root = remote.path();
     let tree = candidate(root, &base, i, approval)?;
-    let enabled = || -> Result<()> {
+    let check = || -> Result<()> {
+        enabled(c, repo)?;
         ensure!(
-            !Work::load(c)?.paused
-                && !c.state.join("drain").exists()
-                && git::head(&c.repo, &c.branch)? == i.base
-                && destination(c)?.0 == repo,
-            "Publishing paused or checkout changed"
+            c.auto_merge || git::head(&c.repo, &c.branch)? == i.base,
+            "Local checkout changed"
         );
         Ok(())
     };
-    enabled()?;
-    let tip = call(
-        root,
-        "git",
-        &["ls-remote", &url, &format!("refs/heads/{}", c.branch)],
-        "",
-        "Confirming GitHub base",
-    )?;
-    ensure!(
-        tip.split_whitespace().next() == Some(&base),
-        "GitHub branch moved during verification"
-    );
+    check()?;
+    if !base_matches(root, &url, &c.branch, &base)? {
+        if c.auto_merge {
+            return Ok(Outcome::Stale);
+        }
+        anyhow::bail!("GitHub branch moved during verification");
+    }
     let subject = format!("Fix in {}", i.files.first().context("No changed files")?);
     let id = push(root, &url, &branch, &base, &tree, &subject, &i.source)?;
-    enabled()?;
+    check()?;
     let title = if i.order.get("report").is_some() {
         subject
     } else {
         i.title().chars().take(120).collect()
     };
+    let note = if c.auto_merge {
+        "Stoke will merge this exact patch after GitHub checks and branch requirements pass."
+    } else {
+        "Review the diff and CI before merging."
+    };
     let body = format!(
-        "Stoke verified this patch against `{base}` and obtained independent review.\n\nChanged files\n\n{}\n\nReview the diff and CI before merging.",
+        "Stoke verified this patch against `{base}` and obtained independent review.\n\nChanged files\n\n{}\n\n{note}",
         i.files
             .iter()
             .map(|f| format!("- `{f}`"))
@@ -320,7 +405,7 @@ fn publish(c: &Config, i: &Item) -> Result<String> {
         &endpoint,
         Some(json!({"head":branch,"base":c.branch,"title":title,"body":body})),
     )?;
-    link(repo, &c.branch, &pr, Some(&id))
+    receipt(c, repo, &pr, Some(&id))
 }
 
 pub fn process(c: &Config, d: &Shared, i: Item) -> Result<()> {
@@ -335,7 +420,9 @@ pub fn process(c: &Config, d: &Shared, i: Item) -> Result<()> {
             return Ok(());
         }
         item.revision += 1;
-        item.order["pullRequest"] = json!({"status":"publishing"});
+        if !pending(c, item) {
+            item.order["pullRequest"] = json!({"status":"publishing"});
+        }
         db.active = Some(json!({"id":i.id(),"title":i.title(),"stage":"publishing","model":""}));
         c.save(&db)?;
     }
@@ -348,9 +435,45 @@ pub fn process(c: &Config, d: &Shared, i: Item) -> Result<()> {
         .find(|x| x.id() == i.id())
         .context("Missing task")?;
     match result {
-        Ok(url) => {
+        Ok(Outcome::Open(url)) => {
             item.publication = None;
             item.order["pullRequest"] = json!({"status":"open","url":url});
+        }
+        Ok(Outcome::Wait(pull, message)) => {
+            let a = item.publication.as_mut().context("Missing approval")?;
+            let url = pull.url(c.auto_pr.as_deref().context("Missing destination")?);
+            a.retry_at =
+                Utc::now() + chrono::Duration::seconds(if a.pull.is_none() { 45 } else { 90 });
+            a.initial_wait = a.pull.is_none();
+            a.pull = Some(pull);
+            a.attempts = 0;
+            item.order["pullRequest"] = json!({"status":"open","url":url,"message":message});
+        }
+        Ok(Outcome::Stale) => {
+            item.stage = Stage::Checking;
+            item.publication = None;
+            item.resolution = None;
+            item.order.as_object_mut().unwrap().remove("pullRequest");
+            item.report(
+                "verification",
+                "Stoke",
+                "GitHub base changed. Rechecking the patch on the new branch tip.",
+            );
+        }
+        Ok(Outcome::Blocked(url, message)) => {
+            item.stage = Stage::Blocked;
+            item.failure = message.into();
+            item.publication = None;
+            item.order["pullRequest"] = json!({"status":"open","url":url,"message":message});
+            item.report("publish", "Stoke", message);
+        }
+        Ok(Outcome::Merged(url, sha)) => {
+            item.stage = Stage::Applied;
+            item.commit = sha;
+            item.publication = None;
+            item.order["pullRequest"] =
+                json!({"status":"open","url":url,"message":"Merged on GitHub."});
+            item.report("publish", "Stoke", "Merged on GitHub.");
         }
         Err(e) if e.is::<agents::ScopeBlock>() => {
             let reason = format!("{e:#}");
@@ -359,6 +482,7 @@ pub fn process(c: &Config, d: &Shared, i: Item) -> Result<()> {
         }
         Err(e) => {
             let a = item.publication.as_mut().context("Missing approval")?;
+            a.initial_wait = false;
             a.attempts += 1;
             a.retry_at = Utc::now() + chrono::Duration::minutes(5 * i64::from(a.attempts));
             let retry = if a.attempts < 3 {
@@ -366,8 +490,18 @@ pub fn process(c: &Config, d: &Shared, i: Item) -> Result<()> {
             } else {
                 " Automatic retries exhausted."
             };
-            item.order["pullRequest"] =
-                json!({"status":"blocked","message":format!("{e}.{retry}")});
+            let message = format!("{e}.{retry}");
+            if let Some(pull) = &a.pull {
+                let url = pull.url(c.auto_pr.as_deref().context("Missing destination")?);
+                item.order["pullRequest"] = json!({"status":"open","url":url,"message":message});
+                if a.attempts >= 3 {
+                    item.stage = Stage::Blocked;
+                    item.failure = message;
+                    item.publication = None;
+                }
+            } else {
+                item.order["pullRequest"] = json!({"status":"blocked","message":message});
+            }
         }
     }
     c.save(&db)
@@ -398,6 +532,7 @@ mod tests {
             port: 4001,
             minutes: 30,
             auto_pr: Some("example/demo".into()),
+            auto_merge: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
             available: settings::defaults(),

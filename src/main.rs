@@ -95,6 +95,8 @@ struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_pr: Option<String>,
     #[serde(default)]
+    auto_merge: bool,
+    #[serde(default)]
     t3_bridge: PathBuf,
     #[serde(default = "settings::defaults")]
     available: Vec<String>,
@@ -373,6 +375,9 @@ impl Config {
                 && (5..=10080).contains(&cfg.minutes),
             "invalid configuration"
         );
+        if cfg.auto_merge {
+            publish::destination(cfg)?;
+        }
         fs::create_dir_all(cfg.state.join("reports"))?;
         for name in &cfg.available {
             Policy::new(name)?;
@@ -407,13 +412,23 @@ impl Worker {
             if item.order["pullRequest"]["status"] == "publishing" {
                 item.order.as_object_mut().unwrap().remove("pullRequest");
             }
+            if cfg.auto_merge && item.reconciling.is_some() {
+                item.reconciling = None;
+                item.resolution = None;
+                item.stage = Stage::Blocked;
+                item.failure = "Local reconciliation stopped after switching to GitHub. Review the earlier run before retrying.".into();
+            }
             // A restart never replays a click. Check the target trailer first.
             if item.stage == Stage::Apply {
                 item.stage = Stage::Ready;
             }
             // A pending approval must come from the currently selected reviewer.
             if item.stage == Stage::Ready
-                && (!item.scope_verified()
+                && ((cfg.auto_merge
+                    && item.publication.is_none()
+                    && item.publish_to == cfg.auto_pr
+                    && !item.order["pullRequest"]["url"].is_string())
+                    || !item.scope_verified()
                     || item.order["reports"]
                         .as_array()
                         .and_then(|reports| reports.iter().rev().find(|r| r["skill"] == "review"))

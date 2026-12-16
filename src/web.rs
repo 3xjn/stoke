@@ -186,6 +186,25 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
             }
             .into();
         }
+        Stage::Ready if c.auto_merge => {
+            let message = if i.publish_to != c.auto_pr {
+                "This older proposal is local only. It needs a new GitHub review."
+            } else if let Some(msg) = i.order["pullRequest"]["message"].as_str() {
+                msg
+            } else if publish::pending(c, i) {
+                "Waiting for GitHub checks and merge requirements."
+            } else {
+                "Waiting for GitHub verification and merge."
+            };
+            t["message"] = message.into();
+            t["status"] =
+                if i.order["pullRequest"]["status"] == "blocked" || i.publish_to != c.auto_pr {
+                    "blocked"
+                } else {
+                    "testing"
+                }
+                .into();
+        }
         Stage::Ready if publish::busy(c, i) => {
             o["pullRequest"] = json!({"status":"publishing"});
             t["status"] = "testing".into();
@@ -262,6 +281,10 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
     let old = item.clone();
     match (op, &item.stage) {
         ("apply", Stage::Ready) => {
+            ensure!(
+                !c.auto_merge,
+                "Local Apply is disabled for GitHub merge projects"
+            );
             ensure!(item.scope_verified(), "The task needs a new review");
             ensure!(!publish::busy(c, item), "Publishing this fix");
             ensure!(
@@ -454,6 +477,7 @@ mod tests {
             port: 3939,
             minutes: 30,
             auto_pr: None,
+            auto_merge: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
             available: settings::defaults(),

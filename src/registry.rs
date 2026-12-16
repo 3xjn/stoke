@@ -144,6 +144,7 @@ impl Hub {
             state,
             available: settings::defaults(),
             auto_pr: None,
+            auto_merge: false,
             gemini_discovery: self.gemini,
             t3_bridge: self.bridge.clone(),
         };
