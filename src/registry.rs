@@ -143,6 +143,7 @@ impl Hub {
             minutes: 30,
             state,
             available: settings::defaults(),
+            auto_pr: None,
             gemini_discovery: self.gemini,
             t3_bridge: self.bridge.clone(),
         };

@@ -14,7 +14,7 @@ Give a project a goal like **?Make search work without a mouse.?** Stoke looks f
 
 ![Example Inbox result for a search bug. Pressing Enter opened the second match. The fix selects the first match and passes tests and review.](docs/inbox.svg)
 
-**Open thread** to steer the agent, **Diff** to inspect the change, or **Apply** to rerun checks and commit locally. Stoke never pushes.
+**Open thread** to steer the agent, **Diff** to inspect the change, or **Apply** to rerun checks and commit locally. You can also [open GitHub pull requests automatically](docs/guide.md#automatic-pull-requests) for new verified fixes. Stoke never merges them.
 
 ## Quick start
 

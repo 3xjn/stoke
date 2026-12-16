@@ -142,6 +142,7 @@ pub fn collect(cfg: &Config, db: &mut Db) -> Result<bool> {
             ),
         );
         item.focus = r["focus"].as_str().unwrap_or("auto").to_owned();
+        item.publish_to = cfg.auto_pr.clone();
         item.order["report"] = r;
         db.items.insert(0, item);
         added = true;

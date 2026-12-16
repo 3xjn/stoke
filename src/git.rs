@@ -358,7 +358,7 @@ fn project_checks(dir: &Path, checks: &[Vec<String>]) -> Result<String> {
     Ok(format!("Passed: {}", passed.join(", ")))
 }
 
-fn tested_tree(
+pub(crate) fn tested_tree(
     repo: &Path,
     head: &str,
     patch: &str,

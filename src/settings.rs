@@ -174,6 +174,7 @@ mod tests {
             state,
             port: 3939,
             minutes: 30,
+            auto_pr: None,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
             available: vec![

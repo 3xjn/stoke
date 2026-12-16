@@ -1,0 +1,513 @@
+//! Publish only new approvals. The publication clone never has access to local Git objects.
+use super::*;
+use git::git;
+use std::io::{Read, Seek};
+use tempfile::TempDir;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Approval {
+    patch: String,
+    base: String,
+    tree: String,
+    attempts: u8,
+    retry_at: DateTime<Utc>,
+}
+
+pub fn approve(c: &Config, i: &mut Item, tree: String) {
+    if i.publish_to.is_none()
+        || i.publish_to != c.auto_pr
+        || i.order["pullRequest"]["url"].is_string()
+    {
+        return;
+    }
+    i.publication = Some(Approval {
+        patch: digest(&i.patch),
+        base: i.base.clone(),
+        tree,
+        attempts: 0,
+        retry_at: Utc::now(),
+    });
+    i.order.as_object_mut().unwrap().remove("pullRequest");
+}
+
+pub fn due(c: &Config, i: &Item, now: DateTime<Utc>) -> bool {
+    i.stage == Stage::Ready
+        && i.publish_to.is_some()
+        && i.publish_to == c.auto_pr
+        && i.publication
+            .as_ref()
+            .is_some_and(|p| p.base == i.base && p.attempts < 3 && p.retry_at <= now)
+}
+
+pub fn busy(c: &Config, i: &Item) -> bool {
+    i.order["pullRequest"]["status"] == "publishing"
+        || (due(c, i, Utc::now()) && Work::load(c).is_ok_and(|w| !w.paused))
+}
+
+fn destination(c: &Config) -> Result<(&str, String)> {
+    let repo = c.auto_pr.as_deref().context("Auto PR disabled")?;
+    let pattern = regex::Regex::new(r"^[A-Za-z0-9][-A-Za-z0-9]*/[A-Za-z0-9_.-]+$")?;
+    ensure!(
+        pattern.is_match(repo) && !matches!(repo.split('/').next_back(), Some("." | "..")),
+        "Set auto_pr to the GitHub owner/repository"
+    );
+    let url = format!("https://github.com/{repo}.git");
+    let origin = git(&c.repo, &["remote", "get-url", "--push", "--all", "origin"])?;
+    let target = origin.trim().trim_end_matches('/').trim_end_matches(".git");
+    ensure!(
+        [
+            "https://github.com/",
+            "git@github.com:",
+            "ssh://git@github.com/"
+        ]
+        .iter()
+        .any(|p| target.eq_ignore_ascii_case(&format!("{p}{repo}"))),
+        "GitHub origin does not match auto_pr"
+    );
+    Ok((repo, url))
+}
+
+// Bound network calls and keep authentication diagnostics out of the Inbox.
+fn call(dir: &Path, tool: &str, args: &[&str], input: &str, label: &str) -> Result<String> {
+    let mut cmd = agents::command(dir, tool);
+    let mut out = tempfile::tempfile()?;
+    cmd.args(args)
+        .stdout(out.try_clone()?)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_HOST", "github.com");
+    agents::run(&mut cmd, label, input, Duration::from_secs(120)).map_err(|_| {
+        anyhow::anyhow!(
+            "{label} failed. Check credentials, connectivity and repository permissions."
+        )
+    })?;
+    out.rewind()?;
+    let mut text = String::new();
+    out.take(65536).read_to_string(&mut text)?;
+    Ok(text.trim().to_owned())
+}
+
+fn remote_base(url: &str, branch: &str) -> Result<(TempDir, String)> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q"])?;
+    git(root, &["check-ref-format", &format!("refs/heads/{branch}")])?;
+    ensure!(
+        git(root, &["ls-remote", "--get-url", url])?.trim() == url,
+        "Refusing a rewritten Git destination"
+    );
+    call(
+        root,
+        "git",
+        &[
+            "fetch",
+            "--no-tags",
+            "--depth=1",
+            url,
+            &format!("refs/heads/{branch}"),
+        ],
+        "",
+        "Fetching GitHub base",
+    )?;
+    git(root, &["checkout", "-q", "-B", "stoke-base", "FETCH_HEAD"])?;
+    let head = git::head(root, "stoke-base")?;
+    Ok((dir, head))
+}
+
+fn candidate(root: &Path, base: &str, i: &Item, approval: &Approval) -> Result<String> {
+    let policy = i.policy()?;
+    ensure!(
+        approval.patch == digest(&i.patch) && approval.base == i.base,
+        "Local approval changed"
+    );
+    let tree = if base == approval.base {
+        approval.tree.clone()
+    } else {
+        let (tree, paths, checks) = git::tested_tree(root, base, &i.patch, &policy)
+            .context("The fix did not apply or pass checks on GitHub's branch. Local Apply remains separate.")?;
+        ensure!(paths == i.files, "Patch scope changed on GitHub");
+        agents::review(
+            root,
+            i.title(),
+            &i.order["brief"].to_string(),
+            &i.patch,
+            &policy,
+            &checks,
+        )
+        .context("Independent review did not approve the fix on GitHub's branch")?;
+        tree
+    };
+    git::run(root, None, &["apply", "--cached", "-"], &i.patch)
+        .context("Cannot reconstruct the reviewed patch")?;
+    ensure!(
+        git(root, &["write-tree"])?.trim() == tree
+            && git::files(root, base, &tree, &policy)? == i.files,
+        "Outgoing tree differs from the tested fix"
+    );
+    Ok(tree)
+}
+
+fn push(
+    root: &Path,
+    url: &str,
+    branch: &str,
+    base: &str,
+    tree: &str,
+    subject: &str,
+    source: &str,
+) -> Result<String> {
+    let reference = format!("refs/heads/{branch}");
+    let existing = call(
+        root,
+        "git",
+        &["ls-remote", url, &reference],
+        "",
+        "Checking the PR branch",
+    )?;
+    if !existing.is_empty() {
+        // Resume after a crash between push and PR creation. Never update an existing ref.
+        call(
+            root,
+            "git",
+            &["fetch", "--no-tags", url, &reference],
+            "",
+            "Reading the PR branch",
+        )?;
+        let info = git(
+            root,
+            &["show", "-s", "--format=%H%n%T%n%P%n%B", "FETCH_HEAD"],
+        )?;
+        let mut lines = info.lines();
+        let id = lines.next().context("Missing PR commit")?;
+        ensure!(
+            lines.next() == Some(tree)
+                && lines.next() == Some(base)
+                && lines.any(|l| l == format!("Stoke-Source: {source}")),
+            "The PR branch already exists with different work. Left it untouched."
+        );
+        return Ok(id.to_owned());
+    }
+    let message = format!("{subject}\n\nStoke-Source: {source}\n");
+    let id = git::run(
+        root,
+        None,
+        &[
+            "-c",
+            "user.name=Stoke",
+            "-c",
+            "user.email=stoke@localhost",
+            "commit-tree",
+            tree,
+            "-p",
+            base,
+        ],
+        &message,
+    )?;
+    let id = id.trim();
+    // An empty lease requires the ref to be absent even if it appeared since ls-remote.
+    call(
+        root,
+        "git",
+        &[
+            "-c",
+            "push.followTags=false",
+            "push",
+            &format!("--force-with-lease={reference}:"),
+            url,
+            &format!("{id}:{reference}"),
+        ],
+        "",
+        "Creating a new Stoke branch",
+    )?;
+    Ok(id.into())
+}
+
+fn api(dir: &Path, endpoint: &str, body: Option<V>) -> Result<V> {
+    let mut args = vec!["api", "--hostname", "github.com", endpoint];
+    if body.is_some() {
+        args.extend(["--method", "POST", "--input", "-"])
+    }
+    args.extend(["--jq", r#"if type=="array" then map({number,base:.base.ref,head:.head.sha,repo:.head.repo.full_name}) else {number,base:.base.ref,head:.head.sha,repo:.head.repo.full_name} end"#]);
+    let text = call(
+        dir,
+        "gh",
+        &args,
+        &body.map(|v| v.to_string()).unwrap_or_default(),
+        "GitHub pull request API",
+    )?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn link(repo: &str, base: &str, pr: &V, expected: Option<&str>) -> Result<String> {
+    ensure!(
+        pr["repo"]
+            .as_str()
+            .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+            && pr["base"] == base
+            && expected.is_none_or(|id| pr["head"] == id),
+        "Unexpected GitHub PR target or commit"
+    );
+    let number = pr["number"]
+        .as_u64()
+        .context("GitHub did not return a PR number")?;
+    Ok(format!("https://github.com/{repo}/pull/{number}"))
+}
+
+fn publish(c: &Config, i: &Item) -> Result<String> {
+    let (repo, url) = destination(c)?;
+    let approval = i.publication.as_ref().context("Missing approval")?;
+    let branch = format!("stoke/fix-{}", &digest(&i.source)[..20]);
+    let owner = repo.split_once('/').unwrap().0;
+    let endpoint = format!("repos/{repo}/pulls");
+    let dir = tempfile::tempdir()?;
+    let existing = api(
+        dir.path(),
+        &format!("{endpoint}?state=all&head={owner}:{branch}"),
+        None,
+    )?;
+    if let Some(pr) = existing
+        .as_array()
+        .context("Invalid GitHub response")?
+        .first()
+    {
+        return link(repo, &c.branch, pr, None);
+    }
+    let (remote, base) = remote_base(&url, &c.branch)?;
+    let root = remote.path();
+    let tree = candidate(root, &base, i, approval)?;
+    let enabled = || -> Result<()> {
+        ensure!(
+            !Work::load(c)?.paused
+                && !c.state.join("drain").exists()
+                && git::head(&c.repo, &c.branch)? == i.base
+                && destination(c)?.0 == repo,
+            "Publishing paused or checkout changed"
+        );
+        Ok(())
+    };
+    enabled()?;
+    let tip = call(
+        root,
+        "git",
+        &["ls-remote", &url, &format!("refs/heads/{}", c.branch)],
+        "",
+        "Confirming GitHub base",
+    )?;
+    ensure!(
+        tip.split_whitespace().next() == Some(&base),
+        "GitHub branch moved during verification"
+    );
+    let subject = format!("Fix in {}", i.files.first().context("No changed files")?);
+    let id = push(root, &url, &branch, &base, &tree, &subject, &i.source)?;
+    enabled()?;
+    let title = if i.order.get("report").is_some() {
+        subject
+    } else {
+        i.title().chars().take(120).collect()
+    };
+    let body = format!(
+        "Stoke verified this patch against `{base}` and obtained independent review.\n\nChanged files\n\n{}\n\nReview the diff and CI before merging.",
+        i.files
+            .iter()
+            .map(|f| format!("- `{f}`"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let pr = api(
+        root,
+        &endpoint,
+        Some(json!({"head":branch,"base":c.branch,"title":title,"body":body})),
+    )?;
+    link(repo, &c.branch, &pr, Some(&id))
+}
+
+pub fn process(c: &Config, d: &Shared, i: Item) -> Result<()> {
+    {
+        let mut db = d.lock().unwrap();
+        let item = db
+            .items
+            .iter_mut()
+            .find(|x| x.id() == i.id())
+            .context("Missing task")?;
+        if !due(c, item, Utc::now()) {
+            return Ok(());
+        }
+        item.revision += 1;
+        item.order["pullRequest"] = json!({"status":"publishing"});
+        db.active = Some(json!({"id":i.id(),"title":i.title(),"stage":"publishing","model":""}));
+        c.save(&db)?;
+    }
+    let result = publish(c, &i);
+    let mut db = d.lock().unwrap();
+    db.active = None;
+    let item = db
+        .items
+        .iter_mut()
+        .find(|x| x.id() == i.id())
+        .context("Missing task")?;
+    match result {
+        Ok(url) => {
+            item.publication = None;
+            item.order["pullRequest"] = json!({"status":"open","url":url});
+        }
+        Err(e) => {
+            let a = item.publication.as_mut().context("Missing approval")?;
+            a.attempts += 1;
+            a.retry_at = Utc::now() + chrono::Duration::minutes(5 * i64::from(a.attempts));
+            let retry = if a.attempts < 3 {
+                " Stoke will retry."
+            } else {
+                " Automatic retries exhausted."
+            };
+            item.order["pullRequest"] =
+                json!({"status":"blocked","message":format!("{e}.{retry}")});
+        }
+    }
+    c.save(&db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(root: &Path) -> Result<Config> {
+        let repo = root.join("project");
+        fs::create_dir(&repo)?;
+        git(&repo, &["init", "-q", "-b", "main"])?;
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/demo.git",
+            ],
+        )?;
+        Ok(Config {
+            name: "demo".into(),
+            repository: "example/demo".into(),
+            repo,
+            branch: "main".into(),
+            port: 4001,
+            minutes: 30,
+            auto_pr: Some("example/demo".into()),
+            gemini_discovery: false,
+            t3_bridge: PathBuf::new(),
+            available: settings::defaults(),
+            state: root.to_owned(),
+        })
+    }
+
+    #[test]
+    fn opt_in_is_per_new_task_and_destination() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = fixture(tmp.path())?;
+        assert_eq!(destination(&c)?.0, "example/demo");
+        let mut i = Item::new("example", "title", String::new());
+        i.stage = Stage::Ready;
+        approve(&c, &mut i, "tree".into());
+        assert!(!due(&c, &i, Utc::now()));
+        i.publish_to = c.auto_pr.clone();
+        approve(&c, &mut i, "tree".into());
+        assert!(due(&c, &i, Utc::now()));
+        let saved: Item = serde_json::from_slice(&serde_json::to_vec(&i)?)?;
+        assert!(due(&c, &saved, Utc::now()));
+        c.auto_pr = Some("example/other".into());
+        assert!(destination(&c).is_err());
+        assert!(!due(&c, &saved, Utc::now()));
+        c.auto_pr = None;
+        assert!(!due(&c, &saved, Utc::now()));
+        Ok(())
+    }
+
+    #[test]
+    fn github_receipt_requires_matching_target_and_commit() -> Result<()> {
+        let pr = json!({"repo":"example/demo","base":"main","head":"abc","number":42});
+        assert_eq!(
+            link("example/demo", "main", &pr, Some("abc"))?,
+            "https://github.com/example/demo/pull/42"
+        );
+        assert!(link("example/demo", "main", &pr, Some("other")).is_err());
+        assert!(link("example/fork", "main", &pr, None).is_err());
+        assert!(link("example/demo", "stable", &pr, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn creates_only_the_reviewed_branch_and_recovers_after_push() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let c = fixture(tmp.path())?;
+        let repo = &c.repo;
+        fs::write(repo.join("a.rs"), "bad\n")?;
+        fs::write(
+            repo.join(".stoke.json"),
+            r#"{"checks":[["git","diff","--check"]]}"#,
+        )?;
+        git(repo, &["add", "."])?;
+        git(
+            repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        )?;
+        let base = git::head(repo, "main")?;
+        let bare = tmp.path().join("remote.git");
+        let url = bare.to_str().unwrap();
+        git(repo, &["clone", "--bare", "--no-local", ".", url])?;
+        fs::write(repo.join("a.rs"), "good\n")?;
+        let policy = Policy::new("project")?;
+        let (patch, files) = git::diff(repo, &base, &policy)?;
+        let mut i = Item::new("abc", "subject", String::new());
+        i.patch = patch;
+        i.files = files;
+        i.base = base.clone();
+        i.focus = "project".into();
+        i.publish_to = c.auto_pr.clone();
+        let (tested, _, _) = git::tested_tree(repo, &base, &i.patch, &policy)?;
+        approve(&c, &mut i, tested.clone());
+        let approval = i.publication.clone().unwrap();
+        fs::write(repo.join("private.txt"), "local only")?;
+        git(repo, &["add", "private.txt"])?;
+        git(
+            repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "private",
+            ],
+        )?;
+        fs::write(repo.join("a.rs"), "private work in progress")?;
+        let (remote, tip) = remote_base(url, "main")?;
+        assert_eq!(tip, base);
+        let root = remote.path();
+        // A fresh clone of the shallow publication base must also support verification.
+        assert_eq!(git::tested_tree(root, &base, &i.patch, &policy)?.0, tested);
+        let tree = candidate(root, &base, &i, &approval)?;
+        i.patch.push('x');
+        assert!(candidate(root, &base, &i, &approval).is_err());
+        let branch = "stoke/fix-abc";
+        let id = push(root, url, branch, &base, &tree, "fix", "abc")?;
+        assert_eq!(git(&bare, &["rev-parse", "main"])?.trim(), base);
+        assert_eq!(git(&bare, &["rev-parse", "stoke/fix-abc^"])?.trim(), base);
+        assert_eq!(git(&bare, &["show", "stoke/fix-abc:a.rs"])?.trim(), "good");
+        assert!(git(&bare, &["show", "stoke/fix-abc:private.txt"]).is_err());
+        assert_eq!(push(root, url, branch, &base, &tree, "fix", "abc")?, id);
+        assert!(push(root, url, branch, &base, &tree, "fix", "other").is_err());
+        assert_eq!(git(&bare, &["rev-parse", branch])?.trim(), id);
+        assert_eq!(
+            fs::read_to_string(repo.join("a.rs"))?,
+            "private work in progress"
+        );
+        Ok(())
+    }
+}

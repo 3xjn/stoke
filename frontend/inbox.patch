@@ -244,10 +244,10 @@ index 0000000..8b00a79
 +];
 diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
 new file mode 100644
-index 0000000..52c5048
+index 0000000..b1f1c82
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,1457 @@
+@@ -0,0 +1,1523 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -260,6 +260,7 @@ index 0000000..52c5048
 +import { Menu, MenuTrigger, MenuItem, MenuPopup, MenuSeparator } from "~/components/ui/menu";
 +import { useAtomValue } from "@effect/atom-react";
 +import { useOpenInPreferredEditor } from "~/editorPreferences";
++import { useOpenPrLink } from "~/lib/openPullRequestLink";
 +import { usePrimaryEnvironmentId } from "~/state/environments";
 +import { serverEnvironment } from "~/state/server";
 +import { ProjectFavicon, type ProjectFaviconProject } from "../../components/ProjectFavicon";
@@ -271,6 +272,7 @@ index 0000000..52c5048
 +  CircleAlertIcon,
 +  FileDiffIcon,
 +  GitCommitHorizontalIcon,
++  GitPullRequestIcon,
 +  InboxIcon,
 +  MessagesSquareIcon,
 +  PauseIcon,
@@ -696,6 +698,40 @@ index 0000000..52c5048
 +  );
 +}
 +
++function PullRequestRow({ request }: { request: NonNullable<Issue["pullRequest"]> }) {
++  const gt = useGT();
++  const openPr = useOpenPrLink();
++  const url = request.url;
++  const number = url && /^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/([1-9]\d*)$/.exec(url)?.[1];
++  return (
++    <BriefRow label={<T>GitHub</T>}>
++      <div className="flex flex-wrap items-center gap-2">
++        {request.status === "publishing" ? (
++          <span role="status">
++            <T>Creating pull request…</T>
++          </span>
++        ) : request.status === "blocked" ? (
++          <span className="text-warning-foreground">
++            {request.message || gt`Could not create a pull request.`}
++          </span>
++        ) : url && number ? (
++          <Button
++            variant="outline"
++            size="compact"
++            title={url}
++            onClick={(event) => openPr(event, url)}
++          >
++            <GitPullRequestIcon />
++            {gt`View PR #${number}`}
++          </Button>
++        ) : (
++          <T>Pull request created. Link unavailable.</T>
++        )}
++      </div>
++    </BriefRow>
++  );
++}
++
 +function IssueBrief({ issue }: { issue: Issue }) {
 +  const { brief, transfer } = issue;
 +  const gt = useGT();
@@ -732,20 +768,21 @@ index 0000000..52c5048
 +          </div>
 +        </BriefRow>
 +      )}
++      {issue.pullRequest && <PullRequestRow request={issue.pullRequest} />}
 +      {ready && transfer.message?.trim() && (
 +        <BriefRow label={<T>Local edits</T>}>{transfer.message}</BriefRow>
 +      )}
 +      {transfer && (ready || applied) && (
-+        <BriefRow label={<T>Target</T>}>
++        <BriefRow label={<T>Local branch</T>}>
 +          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
 +            <code className="text-xs">{transfer.branch}</code>
 +            <span className="text-xs text-muted-foreground">
 +              {applied ? (
 +                transfer.commit?.slice(0, 9)
 +              ) : (transfer.adapted ?? Boolean(transfer.patch)) ? (
-+                <T>Adapted · Local commit only</T>
++                <T>Apply commits the adapted fix locally</T>
 +              ) : (
-+                <T>Local commit only</T>
++                <T>Apply commits locally</T>
 +              )}
 +            </span>
 +          </div>
@@ -773,7 +810,9 @@ index 0000000..52c5048
 +  const ids = commitIds(issue);
 +  return (
 +    <div className="min-w-0 space-y-4 px-4 pb-5 sm:ps-11 sm:pe-6">
-+      {(issue.brief || issue.transfer || issue.measurement) && <IssueBrief issue={issue} />}
++      {(issue.brief || issue.transfer || issue.measurement || issue.pullRequest) && (
++        <IssueBrief issue={issue} />
++      )}
 +      {outcome(issue) === "blocked" &&
 +      /root checkout has uncommitted changes/i.test(issue.reason) ? (
 +        <BlockedCheckout key={issue.retry} issue={issue} />
@@ -845,6 +884,28 @@ index 0000000..52c5048
 +}
 +
 +function IssueStatus({ issue }: { issue: Issue }) {
++  if (issue.transfer?.status === "ready" || !issue.transfer) {
++    switch (issue.pullRequest?.status) {
++      case "open":
++        return (
++          <Badge variant="success">
++            <T>PR created</T>
++          </Badge>
++        );
++      case "publishing":
++        return (
++          <Badge variant="info">
++            <T>Creating PR</T>
++          </Badge>
++        );
++      case "blocked":
++        return (
++          <Badge variant="warning">
++            <T>PR blocked</T>
++          </Badge>
++        );
++    }
++  }
 +  switch (outcome(issue)) {
 +    case "ready":
 +      return (
@@ -1469,7 +1530,9 @@ index 0000000..52c5048
 +        <p className="flex-[1_1_17rem] text-xs text-muted-foreground">
 +          <T>
 +            Only enable repositories you trust. Checks run locally. Background agents use your
-+            signed-in accounts and can send code to providers.
++            signed-in accounts and can send code to providers. Fixes stay local by default. To
++            publish pull requests, set <code>auto_pr</code> to the GitHub owner/repo in the
++            project's local config.
 +          </T>
 +        </p>
 +        <Button size="sm" disabled={!root || sending || refreshing || tooLong} onClick={enable}>
@@ -1509,6 +1572,7 @@ index 0000000..52c5048
 +    result.orders.some(
 +      (order) =>
 +        order.waitingForInput ||
++        order.pullRequest?.status === "publishing" ||
 +        order.transfer?.status === "testing" ||
 +        order.transfer?.status === "recovering",
 +    ),
@@ -1555,6 +1619,8 @@ index 0000000..52c5048
 +          o.title,
 +          o.reason,
 +          o.transfer?.message,
++          o.pullRequest?.url,
++          o.pullRequest?.message,
 +          ...o.commits,
 +          ...o.reports.map((r) => r.model + " " + r.summary),
 +        ]
@@ -1707,10 +1773,10 @@ index 0000000..52c5048
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/history.ts b/apps/web/src/projectExtensions/stoke/history.ts
 new file mode 100644
-index 0000000..72337b8
+index 0000000..e7b6c96
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/history.ts
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,209 @@
 +import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 +import * as Effect from "effect/Effect";
 +import { Atom } from "effect/reactivity";
@@ -1749,6 +1815,15 @@ index 0000000..72337b8
 +});
 +
 +const Order = Schema.Struct({
++  pullRequest: Schema.optional(
++    Schema.NullOr(
++      Schema.Struct({
++        status: Schema.Literals(["open", "blocked", "publishing"]),
++        url: Schema.optional(Schema.NullOr(Schema.String)),
++        message: Schema.optional(Schema.NullOr(Schema.String)),
++      }),
++    ),
++  ),
 +  threadId: Schema.optional(Schema.String),
 +  measurement: Schema.optional(Schema.String),
 +  brief: Schema.optional(

@@ -185,6 +185,10 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
             t["commit"] = i.commit.clone().into();
         }
         Stage::Apply => t["status"] = "testing".into(),
+        Stage::Ready if publish::busy(c, i) => {
+            o["pullRequest"] = json!({"status":"publishing"});
+            t["status"] = "testing".into();
+        }
         Stage::Ready if i.base == base && !base.is_empty() => {
             if i.policy()
                 .and_then(|p| git::can_land(&c.repo, &i.files, &i.patch, &p, i.resolution.as_ref()))
@@ -248,6 +252,7 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
     let old = item.clone();
     match (op, &item.stage) {
         ("apply", Stage::Ready) => {
+            ensure!(!publish::busy(c, item), "Publishing this fix");
             ensure!(
                 git::head(&c.repo, &c.branch)? == item.base
                     && git::can_land(
@@ -405,6 +410,7 @@ mod tests {
             branch: "main".into(),
             port: 3939,
             minutes: 30,
+            auto_pr: None,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
             available: settings::defaults(),

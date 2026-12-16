@@ -2,6 +2,7 @@ mod agents;
 mod engine;
 mod git;
 mod project;
+mod publish;
 mod reconcile;
 mod registry;
 mod reports;
@@ -78,6 +79,8 @@ struct Config {
     minutes: i64,
     #[serde(default)]
     gemini_discovery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_pr: Option<String>,
     #[serde(default)]
     t3_bridge: PathBuf,
     #[serde(default = "settings::defaults")]
@@ -166,6 +169,8 @@ struct Item {
     revision: u64,
     focus: String,
     project_goal: Option<String>,
+    publish_to: Option<String>,
+    publication: Option<publish::Approval>,
     pending: Option<t3::Turn>,
     reconciling: Option<String>,
     resolution: Option<Resolution>,
@@ -314,6 +319,9 @@ impl Worker {
         let mut db = cfg.read()?;
         db.active = None;
         for item in &mut db.items {
+            if item.order["pullRequest"]["status"] == "publishing" {
+                item.order.as_object_mut().unwrap().remove("pullRequest");
+            }
             // A restart never replays a click. Check the target trailer first.
             if item.stage == Stage::Apply {
                 item.stage = Stage::Ready;

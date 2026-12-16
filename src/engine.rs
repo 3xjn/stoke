@@ -80,6 +80,7 @@ fn discover(c: &Config, d: &Shared, base: &str) -> Result<()> {
                 let mut item = Item::new(&format!("scan-{}", nonce()), title, evidence.into());
                 item.focus = task["check"].as_str().context("missing method")?.into();
                 item.project_goal = Some(goal);
+                item.publish_to = c.auto_pr.clone();
                 db.items.insert(0, item);
             }
         }
@@ -193,7 +194,7 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
     item.resolution = None;
     progress(c, d, item.id(), item.title(), "testing", "")?;
     item.order.as_object_mut().unwrap().remove("measurement");
-    let (files, measurement) = git::verify(repo, base, &item.patch, &policy)?;
+    let (tree, files, measurement) = git::tested_tree(repo, base, &item.patch, &policy)?;
     item.files = files;
     if policy.focus != "validation" {
         item.order["measurement"] = json!(measurement);
@@ -213,6 +214,7 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
     item.report("review", agents::CLAUDE, &reason);
     item.stage = Stage::Ready;
     item.base = base.into();
+    publish::approve(c, item, tree);
     item.failure.clear();
     item.attempts = 0;
     Ok(())
@@ -286,6 +288,19 @@ pub fn tick(c: &Config, d: &Shared) -> Result<()> {
             }
         }
         let paused = Work::load(c)?.paused;
+        if !paused
+            && let Some(i) = db
+                .items
+                .iter()
+                .find(|i| publish::due(c, i, Utc::now()))
+                .cloned()
+        {
+            if changed {
+                c.save(&db)?;
+            }
+            drop(db);
+            return publish::process(c, d, i);
+        }
         if !paused && Utc::now() >= db.next_overlap_check {
             db.next_overlap_check = Utc::now() + chrono::Duration::seconds(45);
             changed |= reconcile::schedule(c, &mut db, &base);

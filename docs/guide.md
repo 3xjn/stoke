@@ -45,6 +45,20 @@ Make sure the worker can find your toolchain and any Python dependencies on its 
 
 Registration stops if no checks are found. Generic patches are limited to [supported source and test paths](../src/git.rs). Hidden files, dependency directories, build tooling, manifests, deletions and executable-mode changes are excluded. A successful command alone cannot approve a patch. The reviewer must also accept the evidence. The [optional Kiln profile](kiln.md) keeps compiler-specific benchmarks separate.
 
+## Automatic pull requests
+
+Projects start in local mode. To publish new fixes for a particular project, install GitHub CLI, sign in with `gh auth login`, and make sure Git can push over HTTPS. The signed-in account needs write access to the repository and permission to create PRs.
+
+1. Run `stoke drain` and wait for the service to exit.
+2. Add `"auto_pr": "owner/repository"` to that project's object in `~/.config/stoke/config.projects.json`. For a standalone worker use its config.json instead. Replace the example with the exact GitHub repository for the checkout's origin.
+3. Restart Stoke. Remove the field and restart to disable publishing.
+
+Only tasks added while publishing is enabled qualify. Existing Inbox entries stay local. Each new verified fix gets a separate `stoke/fix-?` branch and a PR against the configured branch. **View PR** opens the result in T3. Review and merge on GitHub. **Apply** remains an independent local commit, so avoid doing both for the same fix.
+
+Stoke builds from GitHub's branch and sends the original patch. It excludes local commits, uncommitted edits and conflict resolutions. If the GitHub base differs, Stoke repeats verification and independent review there, which can use additional quota. The patch, changed file names and a title become visible to everyone with repository access. GitHub Actions may run.
+
+If publication fails, Inbox shows the reason. Stoke retries after five and then ten minutes, checking for the existing PR first. It never replaces an existing branch. A failed PR request can leave the new branch on GitHub. Local Apply stays available after a failed attempt.
+
 ## Controls
 
 ```powershell
