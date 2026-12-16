@@ -61,7 +61,9 @@ If publication fails, Inbox shows the reason. Stoke retries after five and then 
 
 ## Board
 
-In **Inbox ? Board**, add a title and optional details. A card enters **Backlog** and can start immediately. **Run next** moves it ahead of other queued work. Complete an unstarted card to set it aside or reopen it later. The worker picks up submitted cards before automatic findings, oldest first within each group. It runs one job per project at a time. Existing reviews and blocked jobs appear under **Review**.
+In **Inbox ? Board**, add a title and optional details. A card enters **Backlog** and can start immediately. **Run next** moves it ahead of other queued work. Complete an unstarted card to set it aside or reopen it later. Only the active job appears in **In progress**. When a branch changes, waiting fixes return to **Backlog** for rechecking. Stoke alternates rechecks with ordinary work, taking submitted cards before automatic findings. Apply requests and **Run next** take priority.
+
+Stoke checks whether a submitted task fits the project's available checks before starting work. The worker must explain how its result addresses the card. A reviewer checks proposed changes against the original request. Missing inputs or an unrelated proposal can send the card to **Review** with a reason. Retrying a rejected proposal starts fresh without the rejected patch.
 
 The investigator checks the project goal on its own schedule, even while a fix is in progress. It can add one new finding per scan and skips repeated findings. Pause stops both new scans and new work. Your existing queue survives restarts. Discovery and execution can use provider quota at the same time.
 

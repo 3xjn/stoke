@@ -252,6 +252,7 @@ pub fn run(c: &Config, d: &Shared, item: &mut Item, base: &str, policy: &Policy)
     let reason = agents::review(
         before.path(),
         item.title(),
+        &item.evidence,
         &context.to_string(),
         &combined,
         policy,

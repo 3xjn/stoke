@@ -139,6 +139,7 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
         "This task requires a project policy that is no longer available"
     );
     if item.stage == Stage::Apply {
+        ensure!(item.scope_verified(), "Task or patch changed after review");
         ensure!(item.base == base, "Target changed. Rechecking the patch.");
         progress(c, d, item.id(), item.title(), "apply", "")?;
         item.commit = git::apply(
@@ -188,6 +189,7 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
             agents::SONNET,
             result["summary"].as_str().unwrap(),
         );
+        item.order["scopeEvidence"] = result["scope_evidence"].clone();
         item.order["brief"] = result["brief"].clone();
         if result["status"] == "clear" {
             ensure!(
@@ -218,10 +220,11 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
     }
     progress(c, d, item.id(), item.title(), "review", agents::CLAUDE)?;
     let dir = git::checkout(repo, base)?;
-    let review_context = json!({"project_goal":goal,"finding":item.evidence,"prior_failure":item.failure,"worker_evidence":item.order["brief"]});
+    let review_context = json!({"project_goal":goal,"finding":item.evidence,"prior_failure":item.failure,"scope_evidence":item.order["scopeEvidence"],"worker_evidence":item.order["brief"]});
     let reason = agents::review(
         dir.path(),
         item.title(),
+        &item.evidence,
         &review_context.to_string(),
         &item.patch,
         &policy,
@@ -230,6 +233,7 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
     item.report("review", agents::CLAUDE, &reason);
     item.stage = Stage::Ready;
     item.base = base.into();
+    item.reviewed_scope = item.scope_key();
     publish::approve(c, item, tree);
     item.failure.clear();
     item.attempts = 0;
@@ -252,7 +256,9 @@ fn advance(c: &Config, d: &Shared, mut item: Item, base: &str) -> Result<()> {
         let msg = item.failure.clone();
         item.report("check", "Stoke", &msg);
         // Never retry a landing automatically. Recheck and request a new click.
-        if applying {
+        if err.is::<agents::ScopeBlock>() {
+            item.block_scope(&msg);
+        } else if applying {
             if let Some(commit) = git::landed(&c.repo, base, &item.source)? {
                 item.stage = Stage::Applied;
                 item.commit = commit;
@@ -291,12 +297,15 @@ pub fn tick(c: &Config, d: &Shared) -> Result<()> {
         let mut db = d.lock().unwrap();
         let mut changed = reports::collect(c, &mut db)?;
         for i in &mut db.items {
-            if matches!(i.stage, Stage::Ready | Stage::Apply) && i.base != base {
+            if matches!(i.stage, Stage::Ready | Stage::Apply)
+                && (i.base != base || !i.scope_verified())
+            {
                 if let Some(commit) = git::landed(&c.repo, &base, &i.source)? {
                     i.commit = commit;
                     i.stage = Stage::Applied;
                 } else {
                     i.resolution = None;
+                    i.publication = None;
                     i.stage = Stage::Checking;
                 }
                 i.revision += 1;
@@ -323,6 +332,11 @@ pub fn tick(c: &Config, d: &Shared) -> Result<()> {
         }
         let pending = next_job(&db, paused, Utc::now());
         let job = pending.map(|index| {
+            let stage = db.items[index].stage.clone();
+            if stage != Stage::Apply {
+                db.recheck_next = stage != Stage::Checking;
+                changed = true;
+            }
             let item = &mut db.items[index];
             if item.stage == Stage::Queued {
                 item.order["started"] = true.into();
@@ -342,41 +356,63 @@ pub fn tick(c: &Config, d: &Shared) -> Result<()> {
     Ok(())
 }
 
-// A click on Apply takes precedence. Explicit cards outrank new goal findings.
-// Continue repairs before taking fresh work, unless someone selected "Run next".
-fn next_job(db: &Db, paused: bool, now: DateTime<Utc>) -> Option<usize> {
-    db.items
-        .iter()
-        .enumerate()
-        .rev()
-        .filter_map(|(index, i)| {
-            let priority = match i.stage {
-                Stage::Apply => 0,
-                _ if paused => return None,
-                Stage::Queued if i.check_input_at.is_some_and(|at| at > now) => return None,
-                Stage::Queued if i.order["priority"] == true => 1,
-                Stage::Queued if i.check_input_at.is_some() => 5,
-                Stage::Queued
-                    if i.order["started"] == true
-                        || i.pending.is_some()
-                        || i.reconciling.is_some() =>
-                {
+// User overrides come first. Alternate rechecks with ordinary work, even
+// across restarts, so neither a stream of new cards nor stale fixes can starve the other.
+pub fn queue(db: &Db, paused: bool, now: DateTime<Utc>) -> Vec<usize> {
+    let mut orders = Vec::new();
+    let mut checks = Vec::new();
+    let mut work = Vec::new();
+    for (idx, i) in db.items.iter().enumerate().rev() {
+        if db.active.as_ref().is_some_and(|a| a["id"] == i.id()) {
+            continue;
+        }
+        let at = i
+            .check_input_at
+            .or_else(|| i.order["at"].as_str()?.parse::<DateTime<Utc>>().ok());
+        match i.stage {
+            Stage::Apply => orders.push((0, at, idx)),
+            _ if paused => continue,
+            Stage::Checking => checks.push((at, idx)),
+            Stage::Queued if i.check_input_at.is_some_and(|t| t > now) => continue,
+            Stage::Queued if i.order["priority"] == true => orders.push((1, at, idx)),
+            Stage::Queued => {
+                let rank = if i.check_input_at.is_some() {
                     2
-                }
-                Stage::Queued if !i.id().starts_with("scan-") => 3,
-                Stage::Checking => 4,
-                Stage::Queued => 6,
-                _ => return None,
-            };
-            Some((index, priority, i))
-        })
-        .min_by_key(|(_, priority, i)| {
-            let at = i
-                .check_input_at
-                .or_else(|| i.order["at"].as_str()?.parse::<DateTime<Utc>>().ok());
-            (*priority, at)
-        })
-        .map(|(index, _, _)| index)
+                } else if i.order["started"] == true
+                    || i.pending.is_some()
+                    || i.reconciling.is_some()
+                {
+                    0
+                } else if i.id().starts_with("scan-") {
+                    3
+                } else {
+                    1
+                };
+                work.push((rank, at, idx))
+            }
+            _ => {}
+        }
+    }
+    orders.sort_by_key(|(r, t, _)| (*r, *t));
+    work.sort_by_key(|(r, t, _)| (*r, *t));
+    checks.sort_by_key(|(t, _)| *t);
+    let mut result: Vec<_> = orders.into_iter().map(|(_, _, idx)| idx).collect();
+    let mut work = work.into_iter().map(|(_, _, idx)| idx);
+    let mut checks = checks.into_iter().map(|(_, idx)| idx);
+    while work.len() + checks.len() > 0 {
+        if db.recheck_next {
+            result.extend(checks.next());
+            result.extend(work.next());
+        } else {
+            result.extend(work.next());
+            result.extend(checks.next());
+        }
+    }
+    result
+}
+
+fn next_job(db: &Db, paused: bool, now: DateTime<Utc>) -> Option<usize> {
+    queue(db, paused, now).first().copied()
 }
 
 #[cfg(test)]
@@ -400,9 +436,32 @@ mod tests {
         db.items.insert(0, Item::new("new", "new", String::new()));
         assert_eq!(db.items[next_job(&db, false, now).unwrap()].id(), "new");
         db.items[0].stage = Stage::Checking;
+        db.recheck_next = true;
         assert_eq!(db.items[next_job(&db, false, now).unwrap()].id(), "new");
         db.items[0].stage = Stage::Apply;
         assert_eq!(db.items[next_job(&db, true, now).unwrap()].id(), "new");
+    }
+
+    #[test]
+    fn rechecks_share_slots_and_honor_explicit_priority() {
+        let mut db = Db::default();
+        for id in ["report-a", "check-a", "report-b", "check-b"] {
+            let mut i = Item::new(id, id, String::new());
+            i.order["at"] = json!(DateTime::from_timestamp(db.items.len() as i64, 0).unwrap());
+            if id.starts_with("check") {
+                i.stage = Stage::Checking
+            }
+            db.items.push(i);
+        }
+        assert_eq!(queue(&db, false, Utc::now()), [0, 1, 2, 3]);
+        db.recheck_next = true;
+        let mut db: Db = serde_json::from_slice(&serde_json::to_vec(&db).unwrap()).unwrap();
+        assert_eq!(queue(&db, false, Utc::now()), [1, 0, 3, 2]);
+        db.items[2].order["priority"] = true.into();
+        assert_eq!(queue(&db, false, Utc::now()), [2, 1, 0, 3]);
+        db.active = Some(json!({"id":"report-b"}));
+        assert_eq!(queue(&db, false, Utc::now()), [1, 0, 3]);
+        assert!(queue(&db, true, Utc::now()).is_empty());
     }
 
     #[test]

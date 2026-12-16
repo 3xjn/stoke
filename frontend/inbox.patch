@@ -244,10 +244,10 @@ index 0000000..8b00a79
 +];
 diff --git a/apps/web/src/projectExtensions/stoke/Board.tsx b/apps/web/src/projectExtensions/stoke/Board.tsx
 new file mode 100644
-index 0000000..9170530
+index 0000000..3ad870d
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/Board.tsx
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,368 @@
 +import { T, useGT, useMessages } from "gt-react";
 +import { ArrowUpIcon, CheckIcon, ChevronDownIcon, PlusIcon, Undo2Icon } from "lucide-react";
 +import { useState, type ComponentType } from "react";
@@ -295,7 +295,11 @@ index 0000000..9170530
 +}
 +
 +function rank(card: Issue) {
-+  return card.priority ? 0 : card.id.startsWith("scan-") ? 2 : 1;
++  if (card.workStatus === "apply") return 0;
++  if (card.priority) return 1;
++  if (card.workStatus === "retry" || card.workStatus === "resume") return 2;
++  if (card.workStatus === "recheck") return 4;
++  return card.id.startsWith("scan-") ? 5 : 3;
 +}
 +
 +function cardTitle(card: Issue) {
@@ -451,7 +455,7 @@ index 0000000..9170530
 +              <T>Add to backlog</T>
 +            </Button>
 +          </>
-+        ) : stageFor(card) === "backlog" ? (
++        ) : card.backlog ? (
 +          <>
 +            <Button variant="outline" disabled={disabled} onClick={() => update("complete")}>
 +              {busy === "complete" ? <Spinner /> : <CheckIcon />}
@@ -497,8 +501,7 @@ index 0000000..9170530
 +      <div className="flex flex-wrap items-center gap-3">
 +        <p className="min-w-0 flex-[1_1_16rem] text-xs leading-5 text-muted-foreground">
 +          <T>
-+            Stoke picks up the oldest card automatically. Your cards and reports come before scan
-+            results.
++            Stoke picks up work automatically. Your cards and reports come before new scan results.
 +          </T>
 +        </p>
 +        {sources.length > 1 ? (
@@ -530,7 +533,12 @@ index 0000000..9170530
 +        {lanes.map(({ stage, label, dot }) => {
 +          const cards = issues.filter((card) => stageFor(card) === stage);
 +          if (stage === "backlog")
-+            cards.sort((a, b) => rank(a) - rank(b) || Date.parse(a.at) - Date.parse(b.at));
++            cards.sort(
++              (a, b) =>
++                (a.queuePosition ?? Infinity) - (b.queuePosition ?? Infinity) ||
++                rank(a) - rank(b) ||
++                Date.parse(a.at) - Date.parse(b.at),
++            );
 +          return (
 +            <section key={stage} className="min-w-0 space-y-2 rounded-xl bg-muted/30 p-2">
 +              <h2 className="flex items-center gap-2 px-1.5 py-1 text-sm font-medium">
@@ -550,7 +558,7 @@ index 0000000..9170530
 +                  <span className="block text-sm leading-5 font-medium wrap-anywhere">
 +                    {cardTitle(card)}
 +                  </span>
-+                  {stage === "backlog" ? (
++                  {card.backlog ? (
 +                    card.priority ? (
 +                      <Badge variant="info">
 +                        <T>Prioritized</T>
@@ -598,8 +606,7 @@ index 0000000..9170530
 +              <CardActions source={create} close={close} refresh={refresh} />
 +            ) : (
 +              current &&
-+              (stageFor(current) === "backlog" ||
-+                (current.manualCard && stageFor(current) === "done")) && (
++              (current.backlog || (current.manualCard && stageFor(current) === "done")) && (
 +                <CardActions source={current} card={current} close={close} refresh={refresh} />
 +              )
 +            )}
@@ -611,10 +618,10 @@ index 0000000..9170530
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
 new file mode 100644
-index 0000000..5e72c1b
+index 0000000..6243a3f
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,1586 @@
+@@ -0,0 +1,1632 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -1102,6 +1109,39 @@ index 0000000..5e72c1b
 +  );
 +}
 +
++function WorkLabel({ status }: { status: NonNullable<Issue["workStatus"]> }) {
++  switch (status) {
++    case "recheck":
++      return <T>Awaiting recheck</T>;
++    case "retry":
++      return <T>Retry queued</T>;
++    case "resume":
++      return <T>Resume queued</T>;
++    case "apply":
++      return <T>Apply queued</T>;
++    case "execute":
++      return <T>Investigating</T>;
++    case "repair":
++      return <T>Repairing</T>;
++    case "testing":
++      return <T>Testing</T>;
++    case "review":
++      return <T>Reviewing</T>;
++    case "publishing":
++      return <T>Creating PR</T>;
++    case "resolving":
++      return <T>Resolving conflicts</T>;
++    case "selecting":
++      return <T>Selecting checks</T>;
++    case "blocked":
++      return <T>Blocked</T>;
++    case "input":
++      return <T>Waiting for input</T>;
++    case "applying":
++      return <T>Applying locally</T>;
++  }
++}
++
 +function IssueBrief({ issue }: { issue: Issue }) {
 +  const { brief, transfer } = issue;
 +  const gt = useGT();
@@ -1158,15 +1198,19 @@ index 0000000..5e72c1b
 +          </div>
 +        </BriefRow>
 +      )}
-+      {transfer && !ready && !applied && (
-+        <BriefRow label={transfer.status === "blocked" ? <T>Next step</T> : <T>Progress</T>}>
++      {transfer && !ready && !applied && issue.workStatus !== "publishing" && (
++        <BriefRow label={transfer.status === "blocked" ? <T>Blocked</T> : <T>Progress</T>}>
 +          <span role="status">
 +            {transfer.message ||
-+              (transfer.status === "blocked"
-+                ? gt`Check the agent reports before trying again.`
-+                : transfer.status === "testing"
-+                  ? gt`Running tests before committing to ${transfer.branch}.`
-+                  : gt`Adapting the fix to ${transfer.branch}.`)}
++              (issue.workStatus ? (
++                <WorkLabel status={issue.workStatus} />
++              ) : transfer.status === "blocked" ? (
++                gt`Check the agent reports before trying again.`
++              ) : transfer.status === "testing" ? (
++                gt`Running tests before committing to ${transfer.branch}.`
++              ) : (
++                gt`Adapting the fix to ${transfer.branch}.`
++              ))}
 +          </span>
 +        </BriefRow>
 +      )}
@@ -1190,12 +1234,13 @@ index 0000000..5e72c1b
 +      /root checkout has uncommitted changes/i.test(issue.reason) ? (
 +        <BlockedCheckout key={issue.retry} issue={issue} />
 +      ) : (
-+        issue.reason && (
++        issue.reason &&
++        !issue.transfer?.message?.includes(issue.reason) && (
 +          <p className="text-sm wrap-anywhere text-warning-foreground">{issue.reason}</p>
 +        )
 +      )}
 +      {issue.report && <ReportSource report={issue.report} />}
-+      {issue.waitingForInput && issue.threadId && (
++      {(issue.waitingForInput || issue.workStatus === "input") && issue.threadId && (
 +        <p className="text-sm text-muted-foreground">
 +          <T>Choose Open thread to review the request and respond.</T>
 +        </p>
@@ -1257,6 +1302,14 @@ index 0000000..5e72c1b
 +}
 +
 +function IssueStatus({ issue }: { issue: Issue }) {
++  if (issue.workStatus) {
++    const warning = issue.workStatus === "blocked" || issue.workStatus === "input";
++    return (
++      <Badge variant={warning ? "warning" : issue.boardStage === "backlog" ? "secondary" : "info"}>
++        <WorkLabel status={issue.workStatus} />
++      </Badge>
++    );
++  }
 +  if (issue.boardStage === "working" && !issue.transfer && !issue.waitingForInput) {
 +    return (
 +      <Badge variant="info">
@@ -1996,7 +2049,7 @@ index 0000000..5e72c1b
 +    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
 +    .filter(
 +      (o) =>
-+        (board || (!o.backlog && o.boardStage !== "backlog")) &&
++        (board || !o.backlog) &&
 +        (!term ||
 +          [
 +            `#${o.id}`,
@@ -2203,10 +2256,10 @@ index 0000000..5e72c1b
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/history.ts b/apps/web/src/projectExtensions/stoke/history.ts
 new file mode 100644
-index 0000000..faaef1e
+index 0000000..7c24079
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/history.ts
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,239 @@
 +import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 +import * as Effect from "effect/Effect";
 +import { Atom } from "effect/reactivity";
@@ -2246,6 +2299,27 @@ index 0000000..faaef1e
 +
 +const Order = Schema.Struct({
 +  boardStage: Schema.optional(Schema.Literals(["backlog", "working", "review", "done"])),
++  queuePosition: Schema.optional(Schema.Int),
++  workStatus: Schema.optional(
++    Schema.NullOr(
++      Schema.Literals([
++        "recheck",
++        "retry",
++        "resume",
++        "apply",
++        "execute",
++        "repair",
++        "testing",
++        "review",
++        "publishing",
++        "resolving",
++        "selecting",
++        "blocked",
++        "input",
++        "applying",
++      ]),
++    ),
++  ),
 +  backlog: Schema.optional(Schema.Boolean),
 +  manualCard: Schema.optional(Schema.Boolean),
 +  priority: Schema.optional(Schema.Boolean),
@@ -2378,7 +2452,11 @@ index 0000000..faaef1e
 +}
 +
 +export function commitIds(issue: Issue) {
-+  if (issue.transfer) return [issue.transfer.source];
++  if (issue.transfer) {
++    return issue.transfer.patch || /^[a-f\d]{7,40}$/i.test(issue.transfer.source)
++      ? [issue.transfer.source]
++      : [];
++  }
 +  // Some older Noodle versions omit commits reported as “committed as” in the retry.
 +  const ids = new Set<string>();
 +  for (const report of issue.reports.toReversed()) {

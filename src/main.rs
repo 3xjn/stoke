@@ -56,6 +56,13 @@ enum Action {
     },
     /// Run the local Inbox API and connected background workers.
     Serve,
+    /// Withdraw a mismatched proposal from a stopped worker without changing the checkout.
+    RejectScope {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        reason: String,
+    },
     /// Print current activity as JSON.
     Status,
     /// Queue a local finding, even when the worker is offline.
@@ -140,6 +147,8 @@ struct Db {
     discovery_error: String,
     #[serde(default)]
     scans: u64,
+    #[serde(default)]
+    recheck_next: bool,
 }
 #[derive(Default, Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -177,6 +186,7 @@ struct Item {
     revision: u64,
     focus: String,
     project_goal: Option<String>,
+    reviewed_scope: String,
     publish_to: Option<String>,
     publication: Option<publish::Approval>,
     pending: Option<t3::Turn>,
@@ -185,6 +195,50 @@ struct Item {
     check_input_at: Option<DateTime<Utc>>,
 }
 impl Item {
+    fn scope_key(&self) -> String {
+        digest(
+            &json!([
+                "scope-v1",
+                self.id(),
+                self.title(),
+                self.evidence,
+                self.focus,
+                self.base,
+                digest(&self.patch)
+            ])
+            .to_string(),
+        )
+    }
+    fn scope_verified(&self) -> bool {
+        !self.reviewed_scope.is_empty() && self.reviewed_scope == self.scope_key()
+    }
+    // A retry must begin from the task itself, never from a rejected substitute.
+    fn block_scope(&mut self, reason: &str) {
+        self.stage = Stage::Blocked;
+        self.failure = reason.to_owned();
+        self.publication = None;
+        self.reviewed_scope.clear();
+        self.resolution = None;
+        self.reconciling = None;
+        self.check_input_at = None;
+        self.pending = None;
+        self.patch.clear();
+        self.base.clear();
+        self.files.clear();
+        self.focus = "auto".into();
+        self.order["scopeBlocked"] = true.into();
+        if let Some(fields) = self.order.as_object_mut() {
+            fields.remove("brief");
+            fields.remove("scopeEvidence");
+            fields.remove("measurement");
+            if fields
+                .get("pullRequest")
+                .is_some_and(|pr| !pr["url"].is_string())
+            {
+                fields.remove("pullRequest");
+            }
+        }
+    }
     fn policy(&self) -> Result<Policy> {
         Policy::new(if self.focus.is_empty() {
             "validation"
@@ -265,6 +319,26 @@ fn main() -> Result<()> {
     cfg.validate()?;
     let work = Work::load(cfg)?;
     match args.command {
+        Action::RejectScope { id, reason } => {
+            let _lock = cfg.lock()?;
+            let mut db = cfg.read()?;
+            let i = db
+                .items
+                .iter_mut()
+                .find(|i| i.id() == id)
+                .context("Missing task")?;
+            ensure!(
+                matches!(i.stage, Stage::Ready | Stage::Checking | Stage::Blocked)
+                    && !reason.trim().is_empty(),
+                "Expected a pending proposal and reason"
+            );
+            i.block_scope(&reason);
+            i.report("scope", "Stoke", &reason);
+            i.revision += 1;
+            cfg.save(&db)?;
+            println!("{}", json!({"id":id,"stage":"blocked"}));
+            Ok(())
+        }
         Action::ReportIssue(input) => reports::submit(cfg, input),
         Action::Status => {
             let mut db = cfg.read()?;
@@ -339,10 +413,11 @@ impl Worker {
             }
             // A pending approval must come from the currently selected reviewer.
             if item.stage == Stage::Ready
-                && item.order["reports"]
-                    .as_array()
-                    .and_then(|reports| reports.iter().rev().find(|r| r["skill"] == "review"))
-                    .is_none_or(|r| r["model"] != agents::CLAUDE)
+                && (!item.scope_verified()
+                    || item.order["reports"]
+                        .as_array()
+                        .and_then(|reports| reports.iter().rev().find(|r| r["skill"] == "review"))
+                        .is_none_or(|r| r["model"] != agents::CLAUDE))
             {
                 item.stage = Stage::Checking;
                 item.revision += 1;

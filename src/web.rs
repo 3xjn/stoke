@@ -101,15 +101,9 @@ pub fn activity(c: &Config, db: &Db) -> V {
             a
         })
         .collect();
-    let queued: Vec<_> = db
-        .items
-        .iter()
-        .rev()
-        .filter(|i| {
-            matches!(i.stage, Stage::Queued | Stage::Checking | Stage::Apply)
-                && i.check_input_at.is_none()
-                && !db.active.as_ref().is_some_and(|a| a["id"] == i.id())
-        })
+    let queued: Vec<_> = engine::queue(db, false, Utc::now())
+        .into_iter()
+        .map(|idx| &db.items[idx])
         .map(|i| {
             let mut v = json!({"id":i.id(),"title":i.title()});
             if let Some(report) = i.order.get("report") {
@@ -160,12 +154,9 @@ fn token(secret: &str, i: &Item, action: &str) -> String {
 
 fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
     let mut o = i.order.clone();
-    board::annotate(i, &mut o);
     let active = db.active.as_ref().filter(|a| a["id"] == i.id());
-    o["active"] = json!(
-        active.is_some() || matches!(i.stage, Stage::Queued | Stage::Checking | Stage::Apply)
-    );
-    if i.check_input_at.is_some() {
+    board::annotate(i, active, &mut o);
+    if i.check_input_at.is_some() && active.is_none() {
         o["waitingForInput"] = json!(true);
         return o;
     }
@@ -186,12 +177,20 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
             t["status"] = "applied".into();
             t["commit"] = i.commit.clone().into();
         }
-        Stage::Apply => t["status"] = "testing".into(),
+        Stage::Apply => {
+            t["status"] = "testing".into();
+            t["message"] = if active.is_some() {
+                "Retesting before the local commit."
+            } else {
+                "Your Apply request is queued."
+            }
+            .into();
+        }
         Stage::Ready if publish::busy(c, i) => {
             o["pullRequest"] = json!({"status":"publishing"});
             t["status"] = "testing".into();
         }
-        Stage::Ready if i.base == base && !base.is_empty() => {
+        Stage::Ready if i.scope_verified() && i.base == base && !base.is_empty() => {
             if i.policy()
                 .and_then(|p| git::can_land(&c.repo, &i.files, &i.patch, &p, i.resolution.as_ref()))
                 .unwrap_or(false)
@@ -229,7 +228,16 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
                         "Reconciling the fix with local edits in an isolated copy.".into()
                     }
                     Some("repair") => format!("Repair attempt {} of 2.", i.attempts.max(1)),
-                    _ => "Waiting to check the current branch.".into(),
+                    Some("execute") => "Working on the requested task.".into(),
+                    Some("selecting checks") => {
+                        "Checking whether the project can verify this task.".into()
+                    }
+                    _ if i.stage == Stage::Checking => {
+                        "Queued to retest the patch on the current branch.".into()
+                    }
+                    _ if i.pending.is_some() => "Waiting to resume the existing thread.".into(),
+                    _ if i.stage == Stage::Queued => "Queued to retry the task.".into(),
+                    _ => "Waiting for a new review.".into(),
                 }
             }
             .into();
@@ -254,6 +262,7 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
     let old = item.clone();
     match (op, &item.stage) {
         ("apply", Stage::Ready) => {
+            ensure!(item.scope_verified(), "The task needs a new review");
             ensure!(!publish::busy(c, item), "Publishing this fix");
             ensure!(
                 git::head(&c.repo, &c.branch)? == item.base
@@ -269,6 +278,12 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
             item.stage = Stage::Apply;
         }
         ("retry-recovery", Stage::Blocked) => {
+            if item.order["scopeBlocked"] == true {
+                item.order.as_object_mut().unwrap().remove("scopeBlocked");
+                item.failure.clear();
+                item.project_goal = None;
+                item.order["started"] = false.into();
+            }
             item.attempts = 0;
             item.stage =
                 if item.reconciling.is_some() || item.pending.is_some() || item.patch.is_empty() {
@@ -356,12 +371,20 @@ pub fn handle(mut req: Request, c: &Config, d: &Shared, secret: &str) -> Result<
                 }
                 db.clone()
             };
+            let positions = board::positions(&db);
             (
                 200,
                 V::Array(
                     db.items
                         .iter()
-                        .map(|i| view(c, &db, i, secret, &base))
+                        .enumerate()
+                        .map(|(idx, i)| {
+                            let mut order = view(c, &db, i, secret, &base);
+                            if let Some(pos) = positions[idx] {
+                                order["queuePosition"] = pos.into();
+                            }
+                            order
+                        })
                         .collect(),
                 ),
             )

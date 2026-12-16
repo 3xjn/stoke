@@ -32,6 +32,7 @@ pub fn approve(c: &Config, i: &mut Item, tree: String) {
 
 pub fn due(c: &Config, i: &Item, now: DateTime<Utc>) -> bool {
     i.stage == Stage::Ready
+        && i.scope_verified()
         && i.publish_to.is_some()
         && i.publish_to == c.auto_pr
         && i.publication
@@ -129,6 +130,7 @@ fn candidate(root: &Path, base: &str, i: &Item, approval: &Approval) -> Result<S
         agents::review(
             root,
             i.title(),
+            &i.evidence,
             &i.order["brief"].to_string(),
             &i.patch,
             &policy,
@@ -350,6 +352,11 @@ pub fn process(c: &Config, d: &Shared, i: Item) -> Result<()> {
             item.publication = None;
             item.order["pullRequest"] = json!({"status":"open","url":url});
         }
+        Err(e) if e.is::<agents::ScopeBlock>() => {
+            let reason = format!("{e:#}");
+            item.block_scope(&reason);
+            item.report("scope", "Stoke", &reason);
+        }
         Err(e) => {
             let a = item.publication.as_mut().context("Missing approval")?;
             a.attempts += 1;
@@ -405,6 +412,7 @@ mod tests {
         assert_eq!(destination(&c)?.0, "example/demo");
         let mut i = Item::new("example", "title", String::new());
         i.stage = Stage::Ready;
+        i.reviewed_scope = i.scope_key();
         approve(&c, &mut i, "tree".into());
         assert!(!due(&c, &i, Utc::now()));
         i.publish_to = c.auto_pr.clone();

@@ -32,8 +32,10 @@ pub fn cli(hub: &registry::Hub, command: Command) -> Result<()> {
         Command::List { .. } => {
             let mut db = c.read()?;
             reports::collect(c, &mut db)?;
-            let cards:Vec<_>=db.items.iter().map(|i|{
-                json!({"id":i.id(),"title":i.title(),"stage":stage(i),"priority":i.order["priority"]==true,
+            let positions = positions(&db);
+            let cards:Vec<_>=db.items.iter().enumerate().map(|(index,i)|{
+                let (lane,status)=state(i,db.active.as_ref());
+                json!({"id":i.id(),"title":i.title(),"stage":lane,"workStatus":status,"queuePosition":positions[index],"priority":i.order["priority"]==true,
                     "source":if i.id().starts_with("scan-"){"investigator"}else{"submitted"},
                     "threadId":i.order["threadId"],"pullRequest":i.order["pullRequest"]})
             }).collect();
@@ -54,23 +56,53 @@ fn backlog(i: &Item) -> bool {
         && i.check_input_at.is_none()
 }
 
-fn stage(i: &Item) -> &'static str {
-    if backlog(i) {
-        return "backlog";
+pub fn positions(db: &Db) -> Vec<Option<usize>> {
+    let mut result = vec![None; db.items.len()];
+    for (rank, idx) in engine::queue(db, false, Utc::now()).into_iter().enumerate() {
+        result[idx] = Some(rank + 1);
+    }
+    result
+}
+
+fn state(i: &Item, active: Option<&V>) -> (&'static str, Option<&'static str>) {
+    if let Some(a) = active.filter(|a| a["id"] == i.id()) {
+        let status = match a["stage"].as_str() {
+            Some("selecting checks") => "selecting",
+            Some("repair") => "repair",
+            Some("testing") => "testing",
+            Some("review") => "review",
+            Some("publishing") => "publishing",
+            Some("resolving") => "resolving",
+            Some("apply") => "applying",
+            _ => "execute",
+        };
+        return ("working", Some(status));
     }
     if i.check_input_at.is_some() {
-        return "review";
+        return ("review", Some("input"));
     }
     match i.stage {
-        Stage::Ready | Stage::Blocked => "review",
-        Stage::Queued | Stage::Apply | Stage::Checking => "working",
-        Stage::Clear | Stage::Applied | Stage::Archived => "done",
+        Stage::Ready => ("review", None),
+        Stage::Blocked => ("review", Some("blocked")),
+        Stage::Checking => ("backlog", Some("recheck")),
+        Stage::Apply => ("backlog", Some("apply")),
+        Stage::Queued if backlog(i) => ("backlog", None),
+        Stage::Queued if i.pending.is_some() || i.attempts == 0 && i.failure.is_empty() => {
+            ("backlog", Some("resume"))
+        }
+        Stage::Queued => ("backlog", Some("retry")),
+        Stage::Clear | Stage::Applied | Stage::Archived => ("done", None),
     }
 }
 
-pub fn annotate(i: &Item, o: &mut V) {
-    o["boardStage"] = stage(i).into();
-    let waiting = backlog(i);
+pub fn annotate(i: &Item, active: Option<&V>, o: &mut V) {
+    let (lane, status) = state(i, active);
+    o["boardStage"] = lane.into();
+    o["active"] = (lane == "working").into();
+    if let Some(status) = status {
+        o["workStatus"] = status.into();
+    }
+    let waiting = lane == "backlog" && backlog(i);
     if waiting || i.order["manualDone"] == true {
         o["manualCard"] = true.into();
         o["backlog"] = waiting.into();
@@ -183,16 +215,40 @@ mod tests {
         );
         let db = c.read()?;
         assert_eq!(db.items.len(), 1);
-        assert_eq!(stage(&db.items[0]), "backlog");
+        assert_eq!(state(&db.items[0], None).0, "backlog");
         act("start", id)?;
         assert_eq!(c.read()?.items[0].order["priority"], true);
         act("complete", id)?;
-        assert_eq!(stage(&c.read()?.items[0]), "done");
+        assert_eq!(state(&c.read()?.items[0], None).0, "done");
         act("reopen", id)?;
-        assert_eq!(stage(&c.read()?.items[0]), "backlog");
+        assert_eq!(state(&c.read()?.items[0], None).0, "backlog");
         shared.lock().unwrap().items[0].order["started"] = true.into();
         assert!(act("complete", id).is_err());
-        assert_eq!(stage(&shared.lock().unwrap().items[0]), "working");
+        let db = shared.lock().unwrap();
+        let active = json!({"id":id,"stage":"testing"});
+        assert_eq!(
+            state(&db.items[0], Some(&active)),
+            ("working", Some("testing"))
+        );
+        assert_eq!(state(&db.items[0], None), ("backlog", Some("resume")));
+        let mut check = db.items[0].clone();
+        check.stage = Stage::Checking;
+        check.order["id"] = "different".into();
+        assert_eq!(state(&check, Some(&active)), ("backlog", Some("recheck")));
+        check.patch = "first".into();
+        check.reviewed_scope = check.scope_key();
+        assert!(check.scope_verified());
+        check.evidence.push_str("new instructions");
+        assert!(!check.scope_verified());
+        check.reviewed_scope = check.scope_key();
+        check.patch.push_str("changed");
+        assert!(!check.scope_verified());
+        check.block_scope("Wrong task");
+        assert_eq!(state(&check, None), ("review", Some("blocked")));
+        assert!(check.patch.is_empty() && !check.scope_verified());
+        assert_eq!(check.failure, "Wrong task");
+        check.stage = Stage::Apply;
+        assert_eq!(state(&check, None), ("backlog", Some("apply")));
         Ok(())
     }
 }
