@@ -78,15 +78,15 @@ local function timed(module, case)
     return (os.clock() - start) * 1e6 / 120, checksum
 end
 
-local function measure(before, after, case, name)
+local function measure(before, after, case, name, runTimed)
     local ratios, wins = {}, 0
-    local _, expected = timed(before, case)
-    timed(after, case)
+    local _, expected = runTimed(before, case)
+    runTimed(after, case)
     for round = 1, 15 do
         local first = round % 2 == 1
         local base, candidate = 0, 0
         for _, original in {first, not first, not first, first} do
-            local us, checksum = timed(if original then before else after, case)
+            local us, checksum = runTimed(if original then before else after, case)
             assert(equal(checksum, expected) and us > 0, name .. " invalid timing sample")
             if original then base += us else candidate += us end
         end
@@ -95,6 +95,35 @@ local function measure(before, after, case, name)
     end
     table.sort(ratios)
     return {name = name, ratio = ratios[8], wins = wins}
+end
+
+-- Separately reviewed, checked-in workloads share the same timing protocol.
+local extra = process.args[4]
+if extra then
+    local expected = serde.decode("json", fs.readFile(process.args[1] .. "/" .. extra .. ".json"))
+    local before, oldCode = load(1, extra)
+    local after, newCode = load(2, extra)
+    assert(#expected == 256, "Incomplete workload")
+    for i = 1, 256 do
+        assert(equal(before.tick(i), expected[i]) and equal(after.tick(i), expected[i]),
+            `{extra} input {i} differs from the reference`)
+    end
+    local function runExtra(module)
+        local sum = 0
+        local start = os.clock()
+        for _ = 1, 32 do
+            for i = 1, 256 do
+                sum += module.tick(i)
+            end
+        end
+        return os.clock() - start, sum
+    end
+    local result = { checked = 256 }
+    if performance and oldCode ~= newCode then
+        result.sample = measure(before, after, nil, extra, runExtra)
+    end
+    print(serde.encode("json", result))
+    return
 end
 
 local results = {measurements = {}, errorsBefore = 0, comparisons = 0}
@@ -108,7 +137,7 @@ for _, case in cases do
         results.comparisons += 120 * (500 * 4 + 1)
         if performance and oldCode ~= newCode then
             assert(results.errorsBefore == 0, "Invalid performance baseline")
-            table.insert(results.measurements, measure(before, after, case, name))
+            table.insert(results.measurements, measure(before, after, case, name, timed))
         end
     end
 end

@@ -189,6 +189,7 @@ struct Item {
     focus: String,
     project_goal: Option<String>,
     reviewed_scope: String,
+    acceptance: Vec<String>,
     // Only valid for this session's explicitly queued local approvals.
     #[serde(skip)]
     apply_tip: Option<String>,
@@ -201,18 +202,42 @@ struct Item {
 }
 impl Item {
     fn scope_key(&self) -> String {
-        digest(
-            &json!([
-                "scope-v1",
-                self.id(),
-                self.title(),
-                self.evidence,
-                self.focus,
-                self.base,
-                digest(&self.patch)
-            ])
-            .to_string(),
-        )
+        let mut key = json!([
+            "scope-v1",
+            self.id(),
+            self.title(),
+            self.evidence,
+            self.focus,
+            self.base,
+            digest(&self.patch)
+        ]);
+        if self.focus == "feature" {
+            key.as_array_mut()
+                .unwrap()
+                .push(json!([self.acceptance, self.order["acceptanceEvidence"]]));
+        }
+        digest(&key.to_string())
+    }
+    fn review_context(&self) -> V {
+        json!({"finding":self.evidence, "worker_evidence":self.order["brief"],"scope_evidence":self.order["scopeEvidence"],
+            "acceptance":self.acceptance,"acceptance_evidence":self.order["acceptanceEvidence"]})
+    }
+    fn archive_experiment(&mut self) {
+        self.stage = Stage::Archived;
+        self.publication = None;
+        self.reviewed_scope.clear();
+        self.resolution = None;
+        self.reconciling = None;
+        self.check_input_at = None;
+        self.order["experimentArchived"] = true.into();
+        self.order["experimentReason"] = self.failure.clone().into();
+        self.order["failed"] = false.into();
+        // Keep the reports and candidate in local history, never present its
+        // proposed fix or verification as an outcome.
+        if let Some(fields) = self.order.as_object_mut() {
+            fields.remove("brief");
+            fields.remove("measurement");
+        }
     }
     fn approved_base(&self) -> &str {
         if self.stage == Stage::Apply {
@@ -224,6 +249,13 @@ impl Item {
         !self.reviewed_scope.is_empty() && self.reviewed_scope == self.scope_key()
     }
     // A retry must begin from the task itself, never from a rejected substitute.
+    fn restart_scope(&mut self) {
+        self.order.as_object_mut().unwrap().remove("scopeBlocked");
+        self.failure.clear();
+        self.project_goal = None;
+        self.acceptance.clear();
+        self.order["started"] = false.into();
+    }
     fn block_scope(&mut self, reason: &str) {
         self.stage = Stage::Blocked;
         self.failure = reason.to_owned();
@@ -241,6 +273,7 @@ impl Item {
         if let Some(fields) = self.order.as_object_mut() {
             fields.remove("brief");
             fields.remove("scopeEvidence");
+            fields.remove("acceptanceEvidence");
             fields.remove("measurement");
             if fields
                 .get("pullRequest")
@@ -420,6 +453,16 @@ impl Worker {
         for item in &mut db.items {
             if item.order["pullRequest"]["status"] == "publishing" {
                 item.order.as_object_mut().unwrap().remove("pullRequest");
+            }
+            if item.stage == Stage::Blocked
+                && item.focus == "performance"
+                && item.attempts >= 3
+                && item.failure == validation::LEGACY_NO_GAIN
+                && item.pending.is_none()
+                && !item.order["pullRequest"]["url"].is_string()
+            {
+                item.archive_experiment();
+                item.revision += 1;
             }
             if cfg.auto_merge && item.reconciling.is_some() {
                 item.reconciling = None;

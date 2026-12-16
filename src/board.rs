@@ -11,6 +11,9 @@ pub enum Command {
         title: String,
         #[arg(long, default_value = "")]
         description: String,
+        /// Revisit this blocked card once the prerequisite has landed.
+        #[arg(long)]
+        unblocks: Option<String>,
     },
     /// Show the project's board as JSON, including current work and review items.
     List {
@@ -27,8 +30,11 @@ pub fn cli(hub: &registry::Hub, command: Command) -> Result<()> {
     c.validate()?;
     let result = match command {
         Command::Add {
-            title, description, ..
-        } => reports::card(c, title, description, true)?,
+            title,
+            description,
+            unblocks,
+            ..
+        } => reports::card(c, title, description, true, unblocks)?,
         Command::List { .. } => {
             let mut db = c.read()?;
             reports::collect(c, &mut db)?;
@@ -36,6 +42,7 @@ pub fn cli(hub: &registry::Hub, command: Command) -> Result<()> {
             let cards:Vec<_>=db.items.iter().enumerate().map(|(index,i)|{
                 let (lane,status)=state(i,db.active.as_ref());
                 json!({"id":i.id(),"title":i.title(),"stage":lane,"workStatus":status,"queuePosition":positions[index],"priority":i.order["priority"]==true,
+                    "acceptance":i.acceptance,"acceptanceEvidence":i.order["acceptanceEvidence"],"experimentArchived":i.order["experimentArchived"],"experimentReason":i.order["experimentReason"],
                     "source":if i.id().starts_with("scan-"){"investigator"}else{"submitted"},
                     "threadId":i.order["threadId"],"pullRequest":i.order["pullRequest"]})
             }).collect();
@@ -137,6 +144,7 @@ pub fn change(c: &Config, d: &Shared, secret: &str, raw: &[u8]) -> Result<V> {
             req.title.context("Enter a title")?,
             req.description.unwrap_or_default(),
             false,
+            None,
         )?;
         if reports::collect(c, &mut db)? {
             c.save(&db)?

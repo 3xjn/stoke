@@ -1,8 +1,8 @@
 # Optional Kiln compiler profile
 
-The original integration uses three specialized checks. To use them on a compatible compiler workspace, stop Stoke and set the project entry in config.projects.json to use the following available array. Leave other projects on the default project policy.
+The original integration uses three specialized checks. To use them on a compatible compiler workspace, stop Stoke and set the project entry in config.projects.json to use the following available array. Include the optional feature policy below to let agents add capabilities and independent workloads.
 
-    "available": ["performance", "differential", "validation"]
+    "available": ["performance", "differential", "validation", "feature"]
 
 Install Lune and enable gemini_discovery for the discovery setup described below. Existing single-project configurations keep working on port 3939 with their original state.
 
@@ -40,3 +40,14 @@ Apply requires a fresh click. Stoke checks the snapshot again and retests both t
 - `stoke import FILE` seeds an empty state directory from a trusted local JSON snapshot with archived orders, an absolute source checkout path in archive, and an RFC 3339 next scan timestamp in next. Remove old tokens from snapshots. Applied entries remain historical. Pending patches go through testing and review. Never run the previous scheduler alongside Stoke on the same project.
 
 Run `cargo test --release` for local tests. These tests use disposable repositories and do not spend provider usage.
+
+## Adding a benchmark
+
+Create a separate feature card for a new workload. Use a new Rust integration test at `crates/kiln-luau/tests/stoke_bench_<name>.rs`. Use lowercase ASCII letters, digits and underscores in the name. The non-ignored `#[test] fn stoke_bench_inputs()` must include meaningful assertions and generate two files under the workspace's `target/stoke-bench/` with the same stem as the Rust file.
+
+- The `.luau` file starts with `--!optimize 2` on its own line and returns a factory as in the PGO generator. Its module exposes a deterministic numeric `tick(i)`.
+- The `.json` file contains an independently computed array of 256 finite numeric results for inputs 1 through 256.
+
+Stoke checks every output before accepting the benchmark. Subsequent performance trials regenerate the workload on both branches, require identical expected outputs, and time changed bytecode with the same paired rounds and thresholds as the built-in workloads. A performance patch cannot add or rewrite a benchmark.
+
+A completed trial without a qualifying gain goes to Done as **No speedup**. The reports remain accessible. A broken test, inconsistent oracle, missing measurement data or failed build is a verification error and never qualifies as a negative timing result.

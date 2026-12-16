@@ -23,7 +23,7 @@ fn validate_files(files: &[String], policies: &[Policy]) -> Result<()> {
         let path = &parts[1];
         ensure!(
             policies.iter().any(|policy| {
-                if policy.focus == "project" {
+                if matches!(policy.focus.as_str(), "project" | "feature") {
                     return git::allowed(path, policy);
                 }
                 kiln.is_match(path)
@@ -40,11 +40,17 @@ fn validate_files(files: &[String], policies: &[Policy]) -> Result<()> {
 }
 
 pub fn submit(cfg: &Config, input: Input) -> Result<()> {
-    println!("{}", enqueue(cfg, input, false)?);
+    println!("{}", enqueue(cfg, input, false, None)?);
     Ok(())
 }
 
-pub fn card(cfg: &Config, title: String, description: String, thread: bool) -> Result<V> {
+pub fn card(
+    cfg: &Config,
+    title: String,
+    description: String,
+    thread: bool,
+    unblocks: Option<String>,
+) -> Result<V> {
     let evidence = if description.trim().is_empty() {
         title.clone()
     } else {
@@ -60,10 +66,11 @@ pub fn card(cfg: &Config, title: String, description: String, thread: bool) -> R
             key: None,
         },
         !thread,
+        unblocks,
     )
 }
 
-fn enqueue(cfg: &Config, input: Input, from_ui: bool) -> Result<V> {
+fn enqueue(cfg: &Config, input: Input, from_ui: bool, unblocks: Option<String>) -> Result<V> {
     let project = input.project.replace('\\', "/");
     ensure!(
         [
@@ -121,6 +128,21 @@ fn enqueue(cfg: &Config, input: Input, from_ui: bool) -> Result<V> {
     let id = format!("report-{}", &hash[..12]);
     let path = cfg.state.join("reports").join(format!("{id}.json"));
     let mut report = json!({"id":id,"focus":"auto","title":title,"evidence":evidence,"files":files,"created_at":Utc::now()});
+    if let Some(id) = unblocks {
+        let db = cfg.read()?;
+        let target = db
+            .items
+            .iter()
+            .find(|i| {
+                i.id() == id
+                    && i.stage == Stage::Blocked
+                    && i.order["scopeBlocked"] == true
+                    && i.patch.is_empty()
+                    && i.pending.is_none()
+            })
+            .context("Choose a card blocked on a missing prerequisite")?;
+        report["unblocks"] = json!({"id":id,"revision":target.revision});
+    }
     if !from_ui
         && let Ok(thread) = std::env::var("T3CODE_THREAD_ID")
         && Regex::new("^[a-zA-Z0-9_-]{1,128}$")?.is_match(&thread)
@@ -136,6 +158,43 @@ fn enqueue(cfg: &Config, input: Input, from_ui: bool) -> Result<V> {
         Err(e) => return Err(e.into()),
     };
     Ok(json!({"project":cfg.repository,"id":id,"title":title,"duplicate":duplicate}))
+}
+
+// Each dependency is bound to one blocked revision. A failed or subsequently
+// edited card cannot be woken by an old prerequisite a second time.
+fn resume_unblocked(db: &mut Db) -> bool {
+    let completed: Vec<_> = db
+        .items
+        .iter()
+        .filter(|i| i.stage == Stage::Applied && !i.commit.is_empty())
+        .filter_map(|i| {
+            Some((
+                i.order["report"]["unblocks"]["id"].as_str()?.to_owned(),
+                i.order["report"]["unblocks"]["revision"].as_u64()?,
+                i.id().to_owned(),
+            ))
+        })
+        .collect();
+    let mut changed = false;
+    for (id, revision, source) in completed {
+        if let Some(i) = db.items.iter_mut().find(|i| {
+            i.id() == id
+                && i.revision == revision
+                && i.stage == Stage::Blocked
+                && i.order["scopeBlocked"] == true
+                && i.patch.is_empty()
+                && i.pending.is_none()
+        }) {
+            i.restart_scope();
+            i.attempts = 0;
+            i.stage = Stage::Queued;
+            i.revision += 1;
+            i.order["at"] = json!(Utc::now());
+            i.report("prerequisite","Stoke",&format!("Prerequisite {source} landed. Rechecking this card against the updated project."));
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn collect(cfg: &Config, db: &mut Db) -> Result<bool> {
@@ -169,16 +228,37 @@ pub fn collect(cfg: &Config, db: &mut Db) -> Result<bool> {
         additions.push(item);
     }
     if additions.is_empty() {
-        return Ok(false);
+        return Ok(resume_unblocked(db));
     }
     additions.sort_by(|a, b| b.order["at"].as_str().cmp(&a.order["at"].as_str()));
     db.items.splice(0..0, additions);
+    resume_unblocked(db);
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prerequisite_must_land_and_can_only_resume_the_original_block_once() {
+        let mut dependent = Item::new("dependent", "blocked", String::new());
+        dependent.block_scope("missing input");
+        let mut setup = Item::new("setup", "fixture", String::new());
+        setup.order["report"] = json!({"unblocks":{"id":"dependent","revision":0}});
+        let mut db = Db {
+            items: vec![dependent, setup],
+            ..Default::default()
+        };
+        assert!(!resume_unblocked(&mut db));
+        db.items[1].stage = Stage::Applied;
+        db.items[1].commit = "landed".into();
+        assert!(resume_unblocked(&mut db));
+        assert_eq!(db.items[0].stage, Stage::Queued);
+        assert!(db.items[0].failure.is_empty());
+        db.items[0].block_scope("different issue");
+        assert!(!resume_unblocked(&mut db));
+    }
 
     #[test]
     fn report_references_follow_the_selected_project() -> Result<()> {

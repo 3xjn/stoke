@@ -61,6 +61,17 @@ fn run(command: &mut Command, cwd: &Path, timeout: Duration) -> Result<String> {
     Ok(text)
 }
 
+pub const LEGACY_NO_GAIN: &str = "No repeatable speedup. Require at least 5% lower median time and 13 of 15 rounds faster on a changed workload.";
+
+#[derive(Debug)]
+pub struct NoGain(String);
+impl std::fmt::Display for NoGain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NoGain {}
+
 fn benchmark_report(data: &Value, require_gain: bool) -> Result<String> {
     ensure!(
         data["comparisons"] == 2_161_080,
@@ -83,16 +94,28 @@ fn benchmark_report(data: &Value, require_gain: bool) -> Result<String> {
     let mut best = None;
     let mut ratio = 1.0;
     // Identical bytecode is never a gain. Lune encodes an empty table as {}.
-    for row in data["measurements"].as_array().into_iter().flatten() {
+    let mut regression = None;
+    let mut details = Vec::new();
+    let rows = &data["measurements"];
+    ensure!(
+        rows.is_array() || rows.as_object().is_some_and(|o| o.is_empty()),
+        "Missing performance measurements"
+    );
+    for row in rows.as_array().into_iter().flatten() {
         let name = row["name"].as_str().context("Missing workload name")?;
         let time = row["ratio"].as_f64().context("Missing paired timing")?;
         let wins = row["wins"].as_u64().context("Missing round count")?;
         ensure!(time > 0. && wins <= 15, "Invalid measurements");
-        ensure!(
-            time < 1.05,
-            "{name} took {:.1}% longer than the baseline.",
+        if time >= 1.05 {
+            regression = Some(format!(
+                "{name} took {:.1}% longer than the baseline.",
+                (time - 1.) * 100.
+            ));
+        }
+        details.push(format!(
+            "{name}: {:+.1}% time, {wins}/15 wins",
             (time - 1.) * 100.
-        );
+        ));
         if wins >= 13 && time <= 0.95 && time < ratio {
             ratio = time;
             best = Some(format!(
@@ -101,7 +124,107 @@ fn benchmark_report(data: &Value, require_gain: bool) -> Result<String> {
             ));
         }
     }
-    best.context("No repeatable speedup. Require at least 5% lower median time and 13 of 15 rounds faster on a changed workload.")
+    if let Some(reason) = regression {
+        return Err(NoGain(reason).into());
+    }
+    best.ok_or_else(|| {
+        NoGain(if details.is_empty() {
+            "The compiled code was identical on every measured workload. No speedup demonstrated."
+                .into()
+        } else {
+            format!("{LEGACY_NO_GAIN} {}", details.join("; "))
+        })
+        .into()
+    })
+}
+
+fn generate(dir: &Path, stem: &str) -> Result<()> {
+    let output = run(
+        Command::new("cargo")
+            .args([
+                "test",
+                "--locked",
+                "--quiet",
+                "-p",
+                "kiln-luau",
+                "--test",
+                stem,
+                "--",
+                "--exact",
+                "stoke_bench_inputs",
+            ])
+            .env("CARGO_TARGET_DIR", dir.canonicalize()?.join("target")),
+        dir,
+        Duration::from_secs(600),
+    )?;
+    ensure!(
+        output.contains("1 passed;"),
+        "Missing runnable stoke_bench_inputs test in {stem}"
+    );
+    Ok(())
+}
+
+// The workload supplies deterministic inputs and expected outputs. Only
+// Stoke decides how to time the two builds and which changes qualify.
+fn supplemental(a: &Path, b: &Path, stem: &str, measure: bool) -> Result<Option<Value>> {
+    let dir = |root: &Path| root.join("target/stoke-bench");
+    let oracle = |root: &Path| fs::read(dir(root).join(format!("{stem}.json")));
+    let bytes = oracle(a)?;
+    ensure!(bytes == oracle(b)?, "{stem} changed its expected results");
+    let expected: Vec<f64> = serde_json::from_slice(&bytes)?;
+    ensure!(
+        expected.len() == 256 && expected.iter().all(|v| v.is_finite()),
+        "Expected 256 finite numbers for {stem}"
+    );
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("check.luau"),
+        include_bytes!("../validation/kiln.luau"),
+    )?;
+    let output = run(
+        Command::new("lune")
+            .args(["run", "check.luau"])
+            .arg(dir(a))
+            .arg(dir(b))
+            .arg(if measure { "performance" } else { "check" })
+            .arg(stem),
+        tmp.path(),
+        Duration::from_secs(120),
+    )?;
+    let result: Value = serde_json::from_str(output.trim())?;
+    ensure!(result["checked"] == 256, "Incomplete {stem} validation");
+    Ok(result.get("sample").cloned())
+}
+
+pub(crate) fn check_added_benchmarks(dir: &Path, paths: &[String]) -> Result<()> {
+    for path in paths.iter().filter(|p| crate::git::is_generator(p)) {
+        let stem = Path::new(path).file_stem().unwrap().to_str().unwrap();
+        generate(dir, stem)?;
+        supplemental(dir, dir, stem, false)?;
+    }
+    Ok(())
+}
+
+fn extra_samples(base: &Path, candidate: &Path) -> Result<Vec<Value>> {
+    let tests = "crates/kiln-luau/tests";
+    let mut samples = Vec::new();
+    for entry in fs::read_dir(base.join(tests))? {
+        let path = format!("{tests}/{}", entry?.file_name().to_string_lossy());
+        if !crate::git::is_generator(&path) {
+            continue;
+        }
+        ensure!(
+            fs::read(base.join(&path))? == fs::read(candidate.join(&path))?,
+            "Changed benchmark: {path}"
+        );
+        let stem = Path::new(&path).file_stem().unwrap().to_str().unwrap();
+        generate(base, stem)?;
+        generate(candidate, stem)?;
+        if let Some(row) = supplemental(base, candidate, stem, true)? {
+            samples.push(row);
+        }
+    }
+    Ok(samples)
 }
 
 pub fn compare(base: &Path, candidate: &Path, require_gain: bool) -> Result<String> {
@@ -175,7 +298,17 @@ pub fn compare(base: &Path, candidate: &Path, require_gain: bool) -> Result<Stri
         temp.path(),
         Duration::from_secs(120),
     )?;
-    let data: Value = serde_json::from_str(output.trim()).context("Invalid workload results")?;
+    let mut data: Value =
+        serde_json::from_str(output.trim()).context("Invalid workload results")?;
+    if require_gain {
+        let rows = &mut data["measurements"];
+        if rows.as_object().is_some_and(|o| o.is_empty()) {
+            *rows = Value::Array(Vec::new());
+        }
+        rows.as_array_mut()
+            .context("Missing timing results")?
+            .extend(extra_samples(base, candidate)?);
+    }
     benchmark_report(&data, require_gain)
 }
 
@@ -183,6 +316,53 @@ pub fn compare(base: &Path, candidate: &Path, require_gain: bool) -> Result<Stri
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn no_gain_is_distinct_from_incomplete_or_failed_verification() {
+        let mut data = json!({"comparisons":2161080,"errorsBefore":0,"measurements":{}});
+        assert!(benchmark_report(&data, true).unwrap_err().is::<NoGain>());
+        data["measurements"] = json!([{"name":"extra","ratio":1.07,"wins":0}]);
+        assert!(benchmark_report(&data, true).unwrap_err().is::<NoGain>());
+        data["measurements"] = Value::Null;
+        assert!(!benchmark_report(&data, true).unwrap_err().is::<NoGain>());
+        data["errorsBefore"] = 1.into();
+        data["measurements"] = json!([]);
+        assert!(!benchmark_report(&data, true).unwrap_err().is::<NoGain>());
+    }
+
+    #[test]
+    fn new_workload_uses_a_separate_oracle_and_paired_timing() -> Result<()> {
+        if Command::new("lune").arg("--version").output().is_err() {
+            return Ok(());
+        }
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        let stem = "stoke_bench_grid";
+        for (root, expr) in [(a.path(), "i * 2"), (b.path(), "i + i")] {
+            let dir = root.join("target/stoke-bench");
+            fs::create_dir_all(&dir)?;
+            fs::write(
+                dir.join(format!("{stem}.json")),
+                serde_json::to_vec(&(1..=256).map(|i| i * 2).collect::<Vec<_>>())?,
+            )?;
+            fs::write(
+                dir.join(format!("{stem}.luau")),
+                format!(
+                    "--!optimize 2\nreturn function() return {{tick=function(i) return {expr} end}} end"
+                ),
+            )?;
+        }
+        assert!(supplemental(a.path(), a.path(), stem, false)?.is_none());
+        let sample = supplemental(a.path(), b.path(), stem, true)?.unwrap();
+        assert_eq!(sample["name"], stem);
+        assert!(sample["ratio"].as_f64().unwrap() > 0.);
+        fs::write(
+            b.path().join(format!("target/stoke-bench/{stem}.luau")),
+            "--!optimize 2\nreturn function() return {tick=function(i) return i end} end",
+        )?;
+        assert!(supplemental(a.path(), b.path(), stem, true).is_err());
+        Ok(())
+    }
 
     #[test]
     fn timing_gate_requires_consistent_gains_without_regressions() {
@@ -206,7 +386,7 @@ mod tests {
         let b = std::env::var("STOKE_CANDIDATE")?;
         println!("{}", compare(Path::new(&a), Path::new(&b), false)?);
         let err = compare(Path::new(&a), Path::new(&b), true).unwrap_err();
-        ensure!(err.to_string().contains("No repeatable speedup"), "{err}");
+        ensure!(err.is::<NoGain>(), "{err}");
         Ok(())
     }
 }

@@ -118,7 +118,7 @@ pub struct Policy {
 impl Policy {
     pub fn new(focus: &str) -> Result<Self> {
         let packages = match focus {
-            "project" => vec![],
+            "project" | "feature" => vec![],
             "validation" => vec!["kiln-ir"],
             "performance" | "differential" => vec!["kiln-ir", "kiln-opt", "kiln-luau"],
             _ => anyhow::bail!("unknown validation policy: {focus}"),
@@ -130,11 +130,14 @@ impl Policy {
     }
     pub fn goal(&self) -> &'static str {
         match self.focus.as_str() {
+            "feature" => {
+                "Deliver one useful, testable increment toward the project goal. Independent benchmark tooling and fixtures are welcome. Preserve existing benchmarks, tests, fixtures, build, CI and verification commands."
+            }
             "project" => {
                 "Find a concrete, reproducible defect or measurable improvement in the project, guided by its goal. Respect its documented conventions and existing test suite."
             }
             "performance" => {
-                "Speed up generated Luau on the existing monomorphic-entities, bimorphic-entities or untyped-dispatch workloads. Examine the generator in crates/kiln-luau/tests/pgo.rs, docs/pgo.md, optimizer and Luau emitter. Identify a specific repeated cost and a measurable opportunity. Focus on actual runtime, not compilation time or validation. Do not change benchmark inputs, timings, harnesses or existing expectations. No special casing fixtures. Keep all observable behavior unchanged."
+                "Speed up generated Luau on the existing monomorphic-entities, bimorphic-entities or untyped-dispatch workloads, or eligible existing crates/kiln-luau/tests/stoke_bench_*.rs workloads. Examine the generator in crates/kiln-luau/tests/pgo.rs, docs/pgo.md, optimizer and Luau emitter. Identify a specific repeated cost and a measurable opportunity. Focus on actual runtime, not compilation time or validation. Do not change benchmark inputs, timings, harnesses or existing expectations. No special casing fixtures. Keep all observable behavior unchanged."
             }
             "differential" => {
                 "Find a concrete program where optimized and unoptimized Luau disagree. Examine crates/kiln-luau/tests/optimization.rs and kiln-opt passes. Compare return values, signed zero, side effects, errors or evaluation order. Require a reproducible discrepancy with identical input in Lune. Exclude validation, diagnostic wording and style."
@@ -146,6 +149,9 @@ impl Policy {
     }
     pub fn proof(&self) -> &'static str {
         match self.focus.as_str() {
+            "feature" => {
+                "Add a new test file with meaningful assertions about the behavior delivered. For Rust add a package tests/<name>.rs integration test with #[test] and assert!, assert_eq! or assert_ne!. For new scripts/<name>.py add scripts/test_<name>.py with unittest.TestCase, def test_... and self.assert... . Existing scripts and test files are read-only. Run the relevant checks and report measured evidence. Leave no edits if you cannot verify the result."
+            }
             "performance" => {
                 "Demonstrate a specific missed optimization and add focused semantic coverage. Measure the relevant workload before and after when possible. Stoke independently benchmarks the candidate against its parent and rejects noise and regressions. Do not invent gains. If no safe improvement exists leave no edits and return clear."
             }

@@ -89,6 +89,198 @@ pub fn checks(dir: &Path) -> Result<Vec<Vec<String>>> {
     Ok(result)
 }
 
+// Resolve workspace membership before applying the patch. Directory names
+// need not match package names, and nested fixtures can have manifests too.
+pub fn packages(dir: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let mut cmd = crate::git::command("cargo", dir);
+    cmd.args([
+        "metadata",
+        "--no-deps",
+        "--format-version",
+        "1",
+        "--offline",
+    ]);
+    if dir.join("Cargo.lock").is_file() {
+        cmd.arg("--locked");
+    }
+    let out = cmd.output()?;
+    ensure!(
+        out.status.success(),
+        "Cannot determine workspace packages: {:.500}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let metadata: V = serde_json::from_slice(&out.stdout)?;
+    let root = dir.canonicalize()?;
+    let mut packages = Vec::new();
+    for package in metadata["packages"]
+        .as_array()
+        .context("Missing workspace packages")?
+    {
+        let manifest = Path::new(
+            package["manifest_path"]
+                .as_str()
+                .context("Missing manifest")?,
+        )
+        .canonicalize()?;
+        let path = manifest
+            .parent()
+            .context("Missing package directory")?
+            .strip_prefix(&root)?;
+        packages.push((
+            path.to_owned(),
+            package["name"]
+                .as_str()
+                .context("Missing package name")?
+                .to_owned(),
+        ));
+    }
+    packages.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    Ok(packages)
+}
+
+pub struct FeatureChecks {
+    pub suites: Vec<Vec<String>>,
+    pub tests: Vec<(Vec<String>, &'static str)>,
+}
+
+pub fn feature_checks(
+    dir: &Path,
+    paths: &[String],
+    mut suites: Vec<Vec<String>>,
+    packages: Option<&[(PathBuf, String)]>,
+) -> Result<FeatureChecks> {
+    let mut tests = Vec::new();
+    let mut affected = std::collections::BTreeSet::new();
+    let mut rust_test = false;
+    let mut script_test = false;
+    let mut generic_test = false;
+    let mut scripts = false;
+    let mut rust = false;
+    let manual = dir.join(".stoke.json").is_file();
+    let cargo = |name: &str| {
+        let mut args = vec!["cargo".into(), "test".into(), "-p".into(), name.to_owned()];
+        if dir.join("Cargo.lock").is_file() {
+            args.push("--locked".into());
+        }
+        args
+    };
+    let assertion = regex::Regex::new(
+        r"(?m)^\s*(?:#\[test\]\s*)?(?:fn\s+\w+\s*\(\)\s*\{\s*)?assert(?:_eq|_ne)?!\s*\(",
+    )?;
+    for path in paths {
+        if let Some(file) = path.strip_prefix("scripts/") {
+            scripts = true;
+            if file.starts_with("test_") {
+                let src = fs::read_to_string(dir.join(path))?;
+                ensure!(
+                    src.contains("TestCase")
+                        && src.lines().any(|l| l.trim_start().starts_with("def test_"))
+                        && src
+                            .lines()
+                            .any(|l| l.trim_start().starts_with("self.assert")),
+                    "Add unittest tests with assertions to {path}"
+                );
+                tests.push((
+                    [
+                        "python", "-I", "-m", "unittest", "discover", "-s", "scripts", "-p", file,
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
+                    r"(?m)^Ran [1-9][0-9]* tests? in [^\n]*\n\s*OK\r?$",
+                ));
+                script_test = true;
+            }
+            continue;
+        }
+        if let Some((root, name)) = packages.and_then(|all| {
+            all.iter()
+                .find(|(root, _)| Path::new(path).starts_with(root))
+        }) {
+            affected.insert(name);
+            if path.ends_with(".rs") {
+                rust = true;
+                let rel = Path::new(path).strip_prefix(root)?;
+                if rel.parent() == Some(Path::new("tests")) {
+                    let stem = rel
+                        .file_stem()
+                        .and_then(|v| v.to_str())
+                        .context("Invalid Rust test name")?;
+                    ensure!(
+                        stem.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                        "Use a simple test filename in {path}"
+                    );
+                    let src = fs::read_to_string(dir.join(path))?;
+                    let generator = stem.starts_with("stoke_bench_");
+                    if generator || (src.contains("#[test]") && assertion.is_match(&src)) {
+                        let mut args = cargo(name);
+                        args.extend(["--test".into(), stem.to_owned()]);
+                        let expected = if generator {
+                            r"(?m)^test stoke_bench_inputs \.\.\. ok\r?$"
+                        } else {
+                            r"(?m)^test result: ok\. [1-9][0-9]* passed;"
+                        };
+                        tests.push((args, expected));
+                        rust_test |= src.contains("#[test]") && assertion.is_match(&src);
+                    }
+                }
+            }
+        } else {
+            ensure!(
+                !path.ends_with(".rs") || manual,
+                "Rust source outside the base workspace: {path}"
+            );
+            let file = path.rsplit('/').next().unwrap_or_default();
+            if file.starts_with("test_")
+                || file.contains("_test.")
+                || file.contains(".test.")
+                || file.contains(".spec.")
+                || path
+                    .split('/')
+                    .any(|p| matches!(p, "tests" | "test" | "__tests__"))
+            {
+                let src = fs::read_to_string(dir.join(path))?;
+                generic_test |= src.lines().any(|line| {
+                    let line = line.trim_start();
+                    [
+                        "assert ",
+                        "assert(",
+                        "assert.",
+                        "assert_",
+                        "expect(",
+                        "self.assert",
+                        "t.Error",
+                        "t.Fatal",
+                    ]
+                    .iter()
+                    .any(|s| line.starts_with(s))
+                });
+            }
+        }
+    }
+    ensure!(
+        !scripts || script_test,
+        "Add scripts/test_<name>.py with unittest assertions for the new script"
+    );
+    ensure!(
+        !rust || rust_test,
+        "Add a new Rust tests/<name>.rs integration test with #[test] and assertions"
+    );
+    ensure!(
+        rust_test || script_test || generic_test,
+        "Add a new test file with meaningful assertions for the feature"
+    );
+    if packages.is_some() {
+        // Explicit suites remain mandatory. Only narrow the auto-detected
+        // Cargo command, and leave every other project check in place.
+        if !manual && (!affected.is_empty() || paths.iter().all(|p| p.starts_with("scripts/"))) {
+            suites.remove(0);
+        }
+        suites.extend(affected.into_iter().map(|name| cargo(name)));
+    }
+    Ok(FeatureChecks { suites, tests })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

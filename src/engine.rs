@@ -179,6 +179,23 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
         c.available.contains(&policy.focus),
         "This task requires a project policy that is no longer available"
     );
+    if policy.focus == "feature" && item.acceptance.is_empty() {
+        ensure!(
+            item.stage == Stage::Queued && item.pending.is_none(),
+            "Missing original feature criteria"
+        );
+        progress(
+            c,
+            d,
+            item.id(),
+            item.title(),
+            "selecting checks",
+            agents::SONNET,
+        )?;
+        let dir = git::checkout(repo, base)?;
+        item.acceptance = agents::plan(dir.path(), item.title(), &item.evidence)?;
+        item.report("acceptance", agents::SONNET, &item.acceptance.join("\n"));
+    }
     if item.stage == Stage::Apply {
         ensure!(
             !c.auto_merge,
@@ -231,6 +248,9 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
             }
         };
         let result = agents::execution(output)?;
+        if policy.focus == "feature" {
+            agents::verify_acceptance(&result, &item.acceptance)?;
+        }
         let (patch, files) = git::diff(&dir, &started_from, &policy)?;
         item.report(
             "execute",
@@ -239,6 +259,9 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
         );
         item.order["scopeEvidence"] = result["scope_evidence"].clone();
         item.order["brief"] = result["brief"].clone();
+        if policy.focus == "feature" {
+            item.order["acceptanceEvidence"] = result["acceptance_evidence"].clone();
+        }
         if result["status"] == "clear" {
             ensure!(
                 patch.is_empty() && item.patch.is_empty(),
@@ -289,7 +312,9 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
     }
     progress(c, d, item.id(), item.title(), "review", agents::CLAUDE)?;
     let dir = git::checkout(repo, base)?;
-    let review_context = json!({"project_goal":goal,"finding":item.evidence,"prior_failure":item.failure,"scope_evidence":item.order["scopeEvidence"],"worker_evidence":item.order["brief"]});
+    let mut review_context = item.review_context();
+    review_context["project_goal"] = goal.into();
+    review_context["prior_failure"] = item.failure.clone().into();
     let reason = agents::review(
         dir.path(),
         item.title(),
@@ -337,6 +362,11 @@ fn advance(c: &Config, d: &Shared, mut item: Item, base: &str) -> Result<()> {
             } else {
                 item.stage = Stage::Blocked;
             }
+        } else if err.is::<validation::NoGain>()
+            && item.focus == "performance"
+            && item.reconciling.is_none()
+        {
+            item.archive_experiment();
         } else if item.stage != Stage::Blocked {
             item.attempts += 1;
             item.stage = if item.attempts >= 3 {
@@ -530,6 +560,37 @@ fn next_job(db: &Db, paused: bool, now: DateTime<Utc>) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn experiment_archive_preserves_evidence_and_revokes_approval() {
+        let mut i = Item::new("id", "benchmark", "observed".into());
+        i.focus = "performance".into();
+        i.patch = "experiment".into();
+        i.reviewed_scope = i.scope_key();
+        i.failure = validation::LEGACY_NO_GAIN.into();
+        i.order["brief"] = json!({"fix":"proposed"});
+        i.archive_experiment();
+        assert_eq!(i.stage, Stage::Archived);
+        assert_eq!(i.order["experimentReason"], validation::LEGACY_NO_GAIN);
+        assert_eq!(i.order["experimentArchived"], true);
+        assert!(i.order["brief"].is_null() && !i.scope_verified());
+        assert_eq!(i.patch, "experiment");
+    }
+
+    #[test]
+    fn feature_review_is_bound_to_criteria_and_evidence() {
+        let mut i = Item::new("feature", "add tool", "observed".into());
+        i.focus = "feature".into();
+        i.acceptance = vec!["Compare output".into()];
+        i.order["acceptanceEvidence"] = json!(["Output matches"]);
+        i.reviewed_scope = i.scope_key();
+        assert!(i.scope_verified());
+        i.order["acceptanceEvidence"] = json!(["Different"]);
+        assert!(!i.scope_verified());
+        i.reviewed_scope = i.scope_key();
+        i.acceptance.clear();
+        assert!(!i.scope_verified());
+    }
+
     #[test]
     fn approved_batch_only_follows_our_own_disjoint_commits() -> Result<()> {
         let mut db = Db::default();

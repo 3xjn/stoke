@@ -244,7 +244,7 @@ index 0000000..8b00a79
 +];
 diff --git a/apps/web/src/projectExtensions/stoke/Board.tsx b/apps/web/src/projectExtensions/stoke/Board.tsx
 new file mode 100644
-index 0000000..3ad870d
+index 0000000..89b375f
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/Board.tsx
 @@ -0,0 +1,368 @@
@@ -552,7 +552,7 @@ index 0000000..3ad870d
 +                  key={key(card)}
 +                  aria-haspopup="dialog"
 +                  onClick={() => setSelected(key(card))}
-+                  className="block w-full min-w-0 cursor-pointer space-y-2 rounded-lg border bg-background p-3 text-start hover:border-foreground/30 focus-visible:ring-2 focus-visible:ring-ring"
++                  className="block w-full min-w-0 cursor-pointer space-y-2 rounded-lg border bg-background p-3 text-start hover:border-foreground/30 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
 +                >
 +                  <ProjectLabel source={card} />
 +                  <span className="block text-sm leading-5 font-medium wrap-anywhere">
@@ -591,8 +591,8 @@ index 0000000..3ad870d
 +        >
 +          <DialogPopup className={current ? "sm:max-w-2xl" : undefined}>
 +            <DialogHeader>
-+              <DialogTitle className="pe-6">
-+                {current ? cardTitle(current) : <T>Add card</T>}
++              <DialogTitle>
++                <span className="block pe-6">{current ? cardTitle(current) : <T>Add card</T>}</span>
 +              </DialogTitle>
 +              <DialogDescription>{current?.projectName ?? create?.projectName}</DialogDescription>
 +            </DialogHeader>
@@ -618,10 +618,10 @@ index 0000000..3ad870d
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
 new file mode 100644
-index 0000000..b0a2d87
+index 0000000..c3fe0aa
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,1691 @@
+@@ -0,0 +1,1739 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -646,7 +646,6 @@ index 0000000..b0a2d87
 +  CircleAlertIcon,
 +  FileDiffIcon,
 +  GitCommitHorizontalIcon,
-+  GitPullRequestIcon,
 +  InboxIcon,
 +  KanbanIcon,
 +  MessagesSquareIcon,
@@ -657,6 +656,7 @@ index 0000000..b0a2d87
 +} from "lucide-react";
 +import { type ReactNode, useEffect, useState } from "react";
 +
++import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 +import ChatMarkdown from "~/components/ChatMarkdown";
 +import { Badge } from "~/components/ui/badge";
 +import { Button } from "~/components/ui/button";
@@ -965,7 +965,10 @@ index 0000000..b0a2d87
 +    return () => window.clearTimeout(timer);
 +  }, [receipt]);
 +  const ready = issues.flatMap((issue) =>
-+    !issue.active && issue.transfer?.status === "ready" && issue.transfer.token
++    !issue.experimentArchived &&
++    !issue.active &&
++    issue.transfer?.status === "ready" &&
++    issue.transfer.token
 +      ? [{ issue, token: issue.transfer.token }]
 +      : [],
 +  );
@@ -1154,7 +1157,7 @@ index 0000000..b0a2d87
 +            title={url}
 +            onClick={(event) => openPr(event, url)}
 +          >
-+            <GitPullRequestIcon />
++            <PullRequestGlyph.pullRequest />
 +            {gt`View PR #${number}`}
 +          </Button>
 +        ) : (
@@ -1199,15 +1202,18 @@ index 0000000..b0a2d87
 +}
 +
 +function IssueBrief({ issue }: { issue: Issue }) {
-+  const { brief, transfer } = issue;
++  const { brief } = issue;
++  const transfer = issue.experimentArchived ? undefined : issue.transfer;
 +  const gt = useGT();
-+  const clear = outcome(issue) === "clear";
++  const clear = outcome(issue) === "clear" || issue.experimentArchived;
 +  const ready = transfer?.status === "ready";
 +  const applied = transfer?.status === "applied";
 +  return (
 +    <dl className="@container space-y-2.5 text-sm leading-5">
 +      {brief?.issue && <BriefRow label={<T>Issue</T>}>{brief.issue}</BriefRow>}
-+      {brief?.fix ? (
++      {issue.experimentArchived && issue.experimentReason ? (
++        <BriefRow label={<T>Result</T>}>{issue.experimentReason}</BriefRow>
++      ) : brief?.fix ? (
 +        <BriefRow label={clear ? <T>Result</T> : <T>Fix</T>}>{brief.fix}</BriefRow>
 +      ) : transfer?.files.length ? (
 +        <BriefRow label={<T>Files</T>}>
@@ -1274,6 +1280,35 @@ index 0000000..b0a2d87
 +  );
 +}
 +
++function AcceptanceCriteria({ issue }: { issue: Issue }) {
++  const criteria = issue.acceptance;
++  if (!criteria?.length) return null;
++  return (
++    <details className="group/criteria text-sm">
++      <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
++        <ChevronRightIcon aria-hidden className="size-3.5 group-open/criteria:rotate-90" />
++        <T>Acceptance criteria</T>
++        <span className="tabular-nums">{criteria.length}</span>
++      </summary>
++      <ol className="mt-2 list-decimal space-y-2 ps-5 text-sm leading-5 wrap-anywhere select-text marker:text-muted-foreground">
++        {criteria.map((criterion, index) => {
++          const evidence = issue.acceptanceEvidence?.[index]?.trim();
++          return (
++            <li key={criterion}>
++              {criterion}
++              {evidence && (
++                <p className="mt-0.5 text-xs leading-5 whitespace-pre-wrap text-muted-foreground">
++                  {evidence}
++                </p>
++              )}
++            </li>
++          );
++        })}
++      </ol>
++    </details>
++  );
++}
++
 +function IssueDetails({ issue, compact = false }: { issue: InboxIssue; compact?: boolean }) {
 +  const gt = useGT();
 +  const [view, setView] = useState<"reports" | "diff" | null>(null);
@@ -1283,14 +1318,18 @@ index 0000000..b0a2d87
 +      {issue.description && issue.description !== issue.report?.evidence && (
 +        <p className="text-sm whitespace-pre-wrap wrap-anywhere select-text">{issue.description}</p>
 +      )}
-+      {(issue.brief || issue.transfer || issue.measurement || issue.pullRequest) && (
-+        <IssueBrief issue={issue} />
-+      )}
++      {(issue.brief ||
++        issue.transfer ||
++        issue.measurement ||
++        issue.pullRequest ||
++        issue.experimentReason) && <IssueBrief issue={issue} />}
++      <AcceptanceCriteria issue={issue} />
 +      {outcome(issue) === "blocked" &&
 +      /root checkout has uncommitted changes/i.test(issue.reason) ? (
 +        <BlockedCheckout key={issue.retry} issue={issue} />
 +      ) : (
 +        issue.reason &&
++        !issue.experimentArchived &&
 +        !issue.transfer?.message?.includes(issue.reason) && (
 +          <p className="text-sm wrap-anywhere text-warning-foreground">{issue.reason}</p>
 +        )
@@ -1302,7 +1341,7 @@ index 0000000..b0a2d87
 +        </p>
 +      )}
 +      <div className="flex flex-wrap items-center gap-2">
-+        {issue.transfer && (
++        {!issue.experimentArchived && issue.transfer && (
 +          <ApplyFix
 +            key={issue.transfer.source + issue.transfer.status}
 +            issue={issue}
@@ -1396,6 +1435,12 @@ index 0000000..b0a2d87
 +    }
 +  }
 +  switch (outcome(issue)) {
++    case "no-speedup":
++      return (
++        <Badge variant="secondary">
++          <T>No speedup</T>
++        </Badge>
++      );
 +    case "ready":
 +      return (
 +        <Badge variant="success">
@@ -2115,6 +2160,9 @@ index 0000000..b0a2d87
 +            o.brief?.issue,
 +            o.brief?.fix,
 +            o.brief?.verification,
++            o.experimentReason,
++            ...(o.acceptance ?? []),
++            ...(o.acceptanceEvidence ?? []),
 +            ...(o.report?.files ?? []),
 +            o.title,
 +            o.description,
@@ -2315,10 +2363,10 @@ index 0000000..b0a2d87
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/history.ts b/apps/web/src/projectExtensions/stoke/history.ts
 new file mode 100644
-index 0000000..7c24079
+index 0000000..ce986fd
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/history.ts
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,244 @@
 +import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 +import * as Effect from "effect/Effect";
 +import { Atom } from "effect/reactivity";
@@ -2394,6 +2442,10 @@ index 0000000..7c24079
 +  ),
 +  threadId: Schema.optional(Schema.String),
 +  measurement: Schema.optional(Schema.String),
++  experimentArchived: Schema.optional(Schema.Boolean),
++  experimentReason: Schema.optional(Schema.String),
++  acceptance: Schema.optional(Schema.Array(Schema.String)),
++  acceptanceEvidence: Schema.optional(Schema.Array(Schema.String)),
 +  brief: Schema.optional(
 +    Schema.Struct({
 +      issue: Schema.String,
@@ -2487,6 +2539,7 @@ index 0000000..7c24079
 +}
 +
 +export function outcome(issue: Issue) {
++  if (issue.experimentArchived) return "no-speedup";
 +  if (issue.transfer)
 +    return issue.transfer.status === "blocked" ? "apply-blocked" : issue.transfer.status;
 +  if (issue.waitingForInput) return "waiting";

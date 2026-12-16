@@ -156,6 +156,9 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
     let mut o = i.order.clone();
     let active = db.active.as_ref().filter(|a| a["id"] == i.id());
     board::annotate(i, active, &mut o);
+    if !i.acceptance.is_empty() {
+        o["acceptance"] = json!(i.acceptance);
+    }
     if i.check_input_at.is_some() && active.is_none() {
         o["waitingForInput"] = json!(true);
         return o;
@@ -303,10 +306,7 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
         }
         ("retry-recovery", Stage::Blocked) => {
             if item.order["scopeBlocked"] == true {
-                item.order.as_object_mut().unwrap().remove("scopeBlocked");
-                item.failure.clear();
-                item.project_goal = None;
-                item.order["started"] = false.into();
+                item.restart_scope();
             }
             item.attempts = 0;
             item.stage =

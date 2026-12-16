@@ -160,7 +160,7 @@ fn candidate(root: &Path, base: &str, i: &Item, approval: &Approval) -> Result<S
             root,
             i.title(),
             &i.evidence,
-            &i.order["brief"].to_string(),
+            &i.review_context().to_string(),
             &i.patch,
             &policy,
             &checks,

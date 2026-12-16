@@ -247,7 +247,9 @@ pub fn run(c: &Config, d: &Shared, item: &mut Item, base: &str, policy: &Policy)
     progress(c, d, item.id(), item.title(), "testing", "")?;
     let measurement = resolve::verify(&c.repo, &item.base, policy, &res)?;
     progress(c, d, item.id(), item.title(), "review", agents::CLAUDE)?;
-    let context = json!({"conflict_resolution":{"original":item.patch,"local":local,"incremental":res.delta},"finding":item.evidence});
+    let mut context = item.review_context();
+    context["conflict_resolution"] =
+        json!({"original":item.patch,"local":local,"incremental":res.delta});
     let before = git::checkout(&c.repo, &item.base)?;
     let reason = agents::review(
         before.path(),

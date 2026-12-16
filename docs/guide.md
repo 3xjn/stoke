@@ -82,6 +82,14 @@ stoke backlog list --project "example/app"
 
 The commands return JSON and also work with the worker offline. Cards and reported bugs share the same queue. Work must fit the project's supported paths and checks. A board entry can track an investigation even if the agent cannot produce a verified patch.
 
+### Features and prerequisites
+
+To enable feature work for a trusted project, stop Stoke, add `"feature"` to its `available` array and restart. For a project using the default checks set `"available": ["project", "feature"]`. This permits new product code, tests, fixtures and verification tools. Your normal publishing and auto-merge settings apply.
+
+Before coding, Stoke derives up to six acceptance criteria from the card and the files actually available. Expand **Acceptance criteria** in Inbox to inspect them. Each proposed change needs new tests, a result for each criterion, passing project checks and a separate review against the original request. Existing tests, benchmark generators and build configuration stay protected. Feature work uses an additional planning call.
+
+When a blocked card needs a separate tool or benchmark first, pass `--unblocks CARD_ID` to `stoke backlog add` for the prerequisite. Once that work is applied or merged, Stoke requeues the original blocked revision once. Opening a PR, closing a card or marking it clear does not resume the dependent task.
+
 ## Controls
 
 ```powershell

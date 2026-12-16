@@ -10,7 +10,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-fn command(program: &str, dir: &Path) -> Command {
+pub(crate) fn command(program: &str, dir: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(dir)
         .stdin(Stdio::null())
@@ -115,7 +115,7 @@ pub fn checkout(repo: &Path, head: &str) -> Result<TempDir> {
 
 fn check_policy(policy: &Policy) -> Result<()> {
     let valid = match policy.focus.as_str() {
-        "project" => policy.packages.is_empty(),
+        "project" | "feature" => policy.packages.is_empty(),
         "validation" => policy.packages == ["kiln-ir"],
         "performance" | "differential" => {
             !policy.packages.is_empty()
@@ -198,7 +198,77 @@ fn project_source(path: &str) -> bool {
     EXTENSIONS.contains(&ext)
 }
 
+// Additional test and benchmark inputs may be new, never replacements.
+fn feature_addition(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let file = path.rsplit('/').next().unwrap_or_default();
+    path.split('/').any(|p| {
+        matches!(
+            p,
+            "scripts"
+                | "tests"
+                | "test"
+                | "__tests__"
+                | "fixtures"
+                | "examples"
+                | "benches"
+                | "benchmarks"
+                | "bench"
+                | "benchmark"
+        )
+    }) || file.starts_with("test_")
+        || file.starts_with("bench")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+        || file.contains("_test.")
+        || file.contains("_bench.")
+}
+
+fn feature_source(path: &str) -> bool {
+    if let Some(file) = path.strip_prefix("scripts/") {
+        return file.strip_suffix(".py").is_some_and(|name| {
+            !name.is_empty()
+                && !name.starts_with("__")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                && project_source(file)
+        });
+    }
+    if path.to_ascii_lowercase().split('/').any(|s| {
+        matches!(
+            s,
+            "ci" | "buildtools" | "build_scripts" | "workflows" | "hooks" | "automation"
+        )
+    }) {
+        return false;
+    }
+    if let Some((stem, "json" | "txt" | "csv")) = path.rsplit_once('.')
+        && path
+            .split('/')
+            .any(|p| matches!(p, "fixtures" | "benches" | "benchmarks"))
+        && !matches!(
+            path.rsplit('/').next(),
+            Some("package.json" | "package-lock.json" | "tsconfig.json" | "jsconfig.json")
+        )
+    {
+        return project_source(&format!("{stem}.rs"));
+    }
+    project_source(path)
+}
+
 pub(crate) fn allowed(path: &str, policy: &Policy) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower
+        .rsplit('/')
+        .next()
+        .is_some_and(|f| f.starts_with("stoke_bench_") && f.ends_with(".rs"))
+    {
+        return policy.focus == "feature" && is_generator(path) && project_source(path);
+    }
+    if policy.focus == "feature" {
+        return feature_source(path);
+    }
     if policy.focus == "project" {
         return project_source(path);
     }
@@ -256,9 +326,26 @@ pub(crate) fn files(dir: &Path, base: &str, tree: &str, policy: &Policy) -> Resu
                 && seen.insert(path.to_ascii_lowercase()),
             "Only new or modified source and test files in scope are allowed. Check {path}."
         );
+        if policy.focus == "feature" && feature_addition(path) {
+            ensure!(
+                meta[4] == "A",
+                "Existing tests, benchmarks, fixtures and scripts are read-only. Add an independent file instead of changing {path}."
+            );
+        }
         paths.push(path.to_owned());
     }
     Ok(paths)
+}
+
+pub(crate) fn is_generator(path: &str) -> bool {
+    path.strip_prefix("crates/kiln-luau/tests/stoke_bench_")
+        .and_then(|s| s.strip_suffix(".rs"))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
 }
 
 /// Snapshot untracked tests too, without staging anything in the user's T3 thread.
@@ -301,7 +388,11 @@ fn test(dir: &Path, policy: &Policy) -> Result<()> {
     run_check(cmd, &format!("{} tests", policy.packages.join(", ")))
 }
 
-fn run_check(mut cmd: Command, label: &str) -> Result<()> {
+fn run_check(cmd: Command, label: &str) -> Result<()> {
+    checked_output(cmd, label, None)
+}
+
+fn checked_output(mut cmd: Command, label: &str, expected: Option<&str>) -> Result<()> {
     let mut log = tempfile::tempfile()?;
     let mut child = cmd
         .stdout(log.try_clone()?)
@@ -312,6 +403,15 @@ fn run_check(mut cmd: Command, label: &str) -> Result<()> {
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
+                if let Some(pattern) = expected {
+                    log.rewind()?;
+                    let mut buf = String::new();
+                    log.take(4 * 1024 * 1024).read_to_string(&mut buf)?;
+                    ensure!(
+                        regex::Regex::new(pattern)?.is_match(&buf),
+                        "{label} did not execute the required new tests"
+                    );
+                }
                 return Ok(());
             }
             let size = log.metadata()?.len();
@@ -377,8 +477,11 @@ pub(crate) fn tested_tree(
     let dir = candidate.path();
     // Never let the proposed fix select its own checks. Re-discover them
     // from the committed base each time, including on Apply and recovery.
-    let checks = (policy.focus == "project")
+    let checks = matches!(policy.focus.as_str(), "project" | "feature")
         .then(|| crate::project::checks(dir))
+        .transpose()?;
+    let packages = (policy.focus == "feature" && dir.join("Cargo.toml").is_file())
+        .then(|| crate::project::packages(dir))
         .transpose()?;
     run(dir, None, &["apply", "--index", "-"], patch)?;
     let tree = git(dir, &["write-tree"])?.trim().to_owned();
@@ -415,7 +518,37 @@ pub(crate) fn tested_tree(
             }
         }
     }
-    let evidence = if let Some(checks) = checks {
+    let evidence = if policy.focus == "feature" {
+        let generators = paths.iter().any(|p| is_generator(p));
+        if generators {
+            ensure!(
+                paths.iter().all(|p| p
+                    .strip_prefix("crates/kiln-luau/tests/")
+                    .is_some_and(|s| !s.contains('/') && s.ends_with(".rs"))),
+                "Benchmark generators must be submitted separately from product changes"
+            );
+        }
+        let plan =
+            crate::project::feature_checks(dir, &paths, checks.unwrap(), packages.as_deref())?;
+        let mut evidence = Vec::new();
+        if !plan.suites.is_empty() {
+            evidence.push(project_checks(dir, &plan.suites)?);
+        }
+        for (argv, pattern) in plan.tests {
+            let mut cmd = command(&argv[0], dir);
+            cmd.args(&argv[1..])
+                .env("CI", "true")
+                .env("CARGO_TARGET_DIR", dir.join("target"));
+            let label = argv.join(" ");
+            checked_output(cmd, &label, Some(pattern))?;
+            evidence.push(format!("Passed: {label}"));
+        }
+        if generators {
+            crate::validation::check_added_benchmarks(dir, &paths)?;
+            evidence.push("Validated independent benchmark inputs".into());
+        }
+        evidence.join(". ")
+    } else if let Some(checks) = checks {
         project_checks(dir, &checks)?
     } else {
         test(dir, policy)?;
@@ -764,6 +897,118 @@ mod tests {
         ] {
             assert!(!allowed(path, &policy), "{path}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn feature_inputs_are_additive_and_reserved() -> Result<()> {
+        let policy = Policy::new("feature")?;
+        let generator = "crates/kiln-luau/tests/stoke_bench_entities_2.rs";
+        assert!(allowed(generator, &policy));
+        for focus in ["performance", "differential", "project", "validation"] {
+            assert!(!allowed(generator, &Policy::new(focus)?));
+        }
+        for path in [
+            "scripts/bench.py",
+            "tests/fixtures/input.json",
+            "crates/foo/examples/report.rs",
+            "src/product.rs",
+        ] {
+            assert!(allowed(path, &policy), "{path}");
+        }
+        for path in [
+            "scripts/setup.py",
+            "scripts/../test.py",
+            "scripts/bench-pgo.luau",
+            "ci/run.py",
+            ".github/workflows/build.yml",
+            "build.rs",
+            "Cargo.toml",
+            ".stoke.json",
+            "tests/fixtures/package.json",
+            "crates/kiln-luau/tests/stoke_bench_UPPER.rs",
+        ] {
+            assert!(!allowed(path, &policy), "{path}");
+        }
+        let target = repository()?;
+        let repo = target.path();
+        for file in [
+            "scripts/bench.py",
+            "tests/fixtures/input.json",
+            "crates/kiln-luau/tests/pgo.rs",
+            generator,
+        ] {
+            let path = repo.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, "original\n")?;
+            git(repo, &["add", file])?;
+            git(repo, &["commit", "-m", "trusted input"])?;
+            fs::write(&path, "changed\n")?;
+            assert!(diff(repo, &head(repo, "main")?, &policy).is_err(), "{file}");
+            fs::write(path, "original\n")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn feature_runs_new_integration_tests_and_rejects_ignored_tests() -> Result<()> {
+        let target = fixture()?;
+        let repo = target.path();
+        let base = head(repo, "main")?;
+        let policy = Policy::new("feature")?;
+        let work = checkout(repo, &base)?;
+        let dir = work.path();
+        let verify_work = || verify(repo, &base, &diff(dir, &base, &policy)?.0, &policy);
+        fs::write(dir.join(LIB), "pub fn answer()->u8 { 42 }\n")?;
+        assert!(
+            verify_work()
+                .unwrap_err()
+                .to_string()
+                .contains("integration test")
+        );
+        fs::create_dir(dir.join(TEST).parent().unwrap())?;
+        let test = "#[test]\nfn regression() {\n    assert_eq!(kiln_ir::answer(), 42);\n}\n";
+        fs::write(dir.join(TEST), format!("#[ignore]\n{test}"))?;
+        assert!(
+            verify_work()
+                .unwrap_err()
+                .to_string()
+                .contains("did not execute")
+        );
+        fs::write(dir.join(TEST), test)?;
+        let (_, evidence) = verify_work()?;
+        assert!(evidence.contains("cargo test -p kiln-ir --locked --test regression"));
+        Ok(())
+    }
+
+    #[test]
+    fn feature_scripts_must_pass_discovery_in_the_clone() -> Result<()> {
+        if command("python", Path::new("."))
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return Ok(());
+        }
+        let target = fixture()?;
+        let repo = target.path();
+        let base = head(repo, "main")?;
+        let policy = Policy::new("feature")?;
+        let work = checkout(repo, &base)?;
+        let dir = work.path();
+        fs::create_dir(dir.join("scripts"))?;
+        let verify_work = || verify(repo, &base, &diff(dir, &base, &policy)?.0, &policy);
+        fs::write(dir.join("scripts/counter.py"), "answer = 2\n")?;
+        assert!(verify_work().unwrap_err().to_string().contains("unittest"));
+        fs::write(
+            dir.join("scripts/test_counter.py"),
+            "import unittest, counter\nclass Tests(unittest.TestCase):\n    def test_answer(self):\n        self.assertEqual(counter.answer, 42)\n",
+        )?;
+        assert!(verify_work().unwrap_err().to_string().contains("failed"));
+        fs::write(dir.join("scripts/counter.py"), "answer = 42\n")?;
+        let (_, evidence) = verify_work()?;
+        assert!(evidence.contains("unittest discover"));
+        assert!(!evidence.contains("cargo test"));
         Ok(())
     }
 

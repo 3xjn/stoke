@@ -101,6 +101,7 @@ pub fn execute(
                 &item.patch,
                 &item.failure,
                 item.project_goal.as_deref().unwrap_or_default(),
+                &item.acceptance,
                 policy,
             )
         });
