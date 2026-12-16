@@ -18,7 +18,7 @@ Setup clones a pinned T3 checkout into a new folder, applies the [Inbox patch](.
 
 1. In T3 desktop, press Alt if the menu is hidden. Choose **View → Use Custom Frontend** and select the printed folder, normally **stoke-t3/apps/web/dist**.
 2. Add a local Git project to T3. In **Inbox → All projects**, select it, describe a goal and choose **Enable Stoke**. The current branch needs at least one commit. Stoke only works on that branch.
-3. Leave T3 and Stoke running. Each project has its own queue, goal and pause state. The first idle scan is scheduled 30 minutes after enabling. Submitted issues take priority.
+3. Leave T3 and Stoke running. Each project has its own queue, goal and pause state. The first investigator scan is scheduled 30 minutes after enabling. Submitted issues take priority.
 
 **Only enable trusted repositories.** Builds and tests execute local code with your account's permissions. A disposable clone isolates changes but provides no sandbox. Project files, patches and eligible uncommitted edits during conflict repair can reach the signed-in providers. Each enabled project can use quota concurrently.
 
@@ -59,6 +59,19 @@ Stoke builds from GitHub's branch and sends the original patch. It excludes loca
 
 If publication fails, Inbox shows the reason. Stoke retries after five and then ten minutes, checking for the existing PR first. It never replaces an existing branch. A failed PR request can leave the new branch on GitHub. Local Apply stays available after a failed attempt.
 
+## Board
+
+In **Inbox ? Board**, add a title and optional details. A card enters **Backlog** and can start immediately. **Run next** moves it ahead of other queued work. Complete an unstarted card to set it aside or reopen it later. The worker picks up submitted cards before automatic findings, oldest first within each group. It runs one job per project at a time. Existing reviews and blocked jobs appear under **Review**.
+
+The investigator checks the project goal on its own schedule, even while a fix is in progress. It can add one new finding per scan and skips repeated findings. Pause stops both new scans and new work. Your existing queue survives restarts. Discovery and execution can use provider quota at the same time.
+
+```powershell
+stoke backlog add --project "example/app" --title "Fix search selection" --description "Enter should open the first result after changing the query."
+stoke backlog list --project "example/app"
+```
+
+The commands return JSON and also work with the worker offline. Cards and reported bugs share the same queue. Work must fit the project's supported paths and checks. A board entry can track an investigation even if the agent cannot produce a verified patch.
+
 ## Controls
 
 ```powershell
@@ -69,7 +82,7 @@ stoke report-issue --project "example/app" --title "Search skips the first resul
 stoke drain
 ```
 
-Use the T3 project name or full checkout path. If two checkouts share a name, use the full path. The optional [report-issue skill](../skills/report-issue/SKILL.md) can route findings from chats. For that skill, copy the installed stoke.exe alongside itself as report_issue.exe on PATH.
+Use the T3 project name or full checkout path. If two checkouts share a name, use the full path. The optional [report-issue skill](../skills/report-issue/SKILL.md) can route findings from chats. Install the skill in your agent?s skills directory and make sure stoke is on PATH.
 
 - **Pause** stops new automatic work for one project. Active work can finish. **Drain** stops the service after active jobs finish.
 - **Open thread** opens the latest execution or repair turn. Discovery and independent review run separately. Overlapping edits are tested in isolation. If intent is unclear Stoke stops for review. Apply requires a fresh click.

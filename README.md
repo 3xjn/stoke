@@ -29,7 +29,7 @@ stoke serve
 1. In T3, choose **View → Use Custom Frontend** and select the folder printed by setup.
 2. Open **Inbox → All projects**, pick a trusted repo, enter a goal, and click **Enable Stoke**.
 
-Leave T3 and Stoke running. Every 30 minutes, an idle project looks for work. [Queue a specific issue](docs/guide.md#controls) to give it priority.
+Leave T3 and Stoke running. Open **Inbox ? Board** to add work or [queue it from a chat](docs/guide.md#board). The investigator keeps looking for new cards every 30 minutes, even while the worker is busy.
 
 Stoke detects Rust, Go, Python, and JavaScript test suites. [Define custom checks](docs/guide.md#project-checks) for other setups.
 

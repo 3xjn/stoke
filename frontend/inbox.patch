@@ -242,12 +242,379 @@ index 0000000..8b00a79
 +    })),
 +  },
 +];
+diff --git a/apps/web/src/projectExtensions/stoke/Board.tsx b/apps/web/src/projectExtensions/stoke/Board.tsx
+new file mode 100644
+index 0000000..9170530
+--- /dev/null
++++ b/apps/web/src/projectExtensions/stoke/Board.tsx
+@@ -0,0 +1,361 @@
++import { T, useGT, useMessages } from "gt-react";
++import { ArrowUpIcon, CheckIcon, ChevronDownIcon, PlusIcon, Undo2Icon } from "lucide-react";
++import { useState, type ComponentType } from "react";
++import { ProjectFavicon } from "~/components/ProjectFavicon";
++import { Badge } from "~/components/ui/badge";
++import { Button } from "~/components/ui/button";
++import {
++  Dialog,
++  DialogPopup,
++  DialogHeader,
++  DialogTitle,
++  DialogDescription,
++  DialogPanel,
++  DialogFooter,
++} from "~/components/ui/dialog";
++import { Input } from "~/components/ui/input";
++import { Menu, MenuItem, MenuPopup, MenuTrigger } from "~/components/ui/menu";
++import { Spinner } from "~/components/ui/spinner";
++import { Textarea } from "~/components/ui/textarea";
++import { cn } from "~/lib/utils";
++import { useEnvironmentQuery } from "~/state/query";
++import { activityAtom, issueTitle, type Issue } from "./history";
++import type { InboxIssue } from "./StokeInbox";
++
++type Source = Pick<InboxIssue, "projectName" | "feed" | "project">;
++type Stage = NonNullable<Issue["boardStage"]>;
++type Props = {
++  sources: Source[];
++  issues: InboxIssue[];
++  filtered: boolean;
++  refresh: () => void;
++  Status: ComponentType<{ issue: Issue }>;
++  Details: ComponentType<{ issue: InboxIssue; compact?: boolean }>;
++};
++type Action = "add" | "complete" | "start" | "reopen";
++
++function stageFor(card: Issue): Stage {
++  if (card.boardStage) return card.boardStage;
++  if (card.backlog) return "backlog";
++  if (card.active || card.transfer?.status === "testing" || card.transfer?.status === "recovering")
++    return "working";
++  if (card.waitingForInput || card.failed || (card.transfer && card.transfer.status !== "applied"))
++    return "review";
++  return "done";
++}
++
++function rank(card: Issue) {
++  return card.priority ? 0 : card.id.startsWith("scan-") ? 2 : 1;
++}
++
++function cardTitle(card: Issue) {
++  return card.report?.title ?? (card.manualCard ? card.title : issueTitle(card.title));
++}
++
++function ProjectLabel({ source }: { source: Source }) {
++  return (
++    <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
++      <ProjectFavicon
++        project={source.project}
++        fallbackProjects={source.project.fallbackProjects}
++        className="size-3.5 shrink-0"
++      />
++      <span className="truncate">{source.projectName}</span>
++    </span>
++  );
++}
++
++function CardActions({
++  source,
++  card,
++  close,
++  refresh,
++}: {
++  source: Source;
++  card?: InboxIssue;
++  close: () => void;
++  refresh: () => void;
++}) {
++  const gt = useGT();
++  const { port, repository } = source.feed;
++  const {
++    data,
++    refresh: reload,
++    error: offline,
++  } = useEnvironmentQuery(activityAtom(port), useMessages());
++  const [title, setTitle] = useState("");
++  const [description, setDescription] = useState("");
++  const [busy, setBusy] = useState<Action>();
++  const [error, setError] = useState<string>();
++  const settings = data?.settings;
++  const ready =
++    settings?.project.toLowerCase() === repository.toLowerCase() &&
++    data?.state !== "draining" &&
++    !offline;
++  const disabled = !ready || busy !== undefined;
++
++  async function update(action: Action) {
++    if (!settings || disabled || (action === "add" && !title.trim())) return;
++    setBusy(action);
++    setError(undefined);
++    try {
++      const response = await fetch(`http://127.0.0.1:${port}/api/history/board`, {
++        method: "POST",
++        credentials: "omit",
++        redirect: "error",
++        referrerPolicy: "no-referrer",
++        signal: AbortSignal.timeout(10000),
++        body: JSON.stringify({
++          token: settings.token,
++          action,
++          ...(card ? { id: card.id } : { title: title.trim(), description: description.trim() }),
++        }),
++      });
++      const result: unknown = await response.json();
++      if (
++        response.ok &&
++        result &&
++        typeof result === "object" &&
++        "id" in result &&
++        typeof result.id === "string"
++      ) {
++        close();
++      } else {
++        setError(
++          result &&
++            typeof result === "object" &&
++            "error" in result &&
++            typeof result.error === "string"
++            ? result.error
++            : gt`Could not update the card. Refresh the board and try again.`,
++        );
++      }
++    } catch {
++      setError(gt`Could not confirm the change. Check the board before retrying.`);
++    } finally {
++      reload();
++      refresh();
++      setBusy(undefined);
++    }
++  }
++
++  return (
++    <>
++      {!card && (
++        <DialogPanel>
++          <form
++            id="stoke-new-card"
++            className="space-y-3"
++            onSubmit={(event) => {
++              event.preventDefault();
++              void update("add");
++            }}
++          >
++            <label className="block space-y-1.5 text-sm font-medium">
++              <span>
++                <T>Title</T>
++              </span>
++              <Input
++                autoFocus
++                required
++                maxLength={180}
++                placeholder={gt`What should Stoke work on?`}
++                value={title}
++                onValueChange={setTitle}
++                readOnly={!!busy}
++              />
++            </label>
++            <label className="block space-y-1.5 text-sm">
++              <span>
++                <T>Details (optional)</T>
++              </span>
++              <Textarea
++                rows={4}
++                maxLength={8000}
++                placeholder={gt`Describe the goal, examples, or steps to reproduce.`}
++                value={description}
++                onChange={(event) => setDescription(event.currentTarget.value)}
++                readOnly={!!busy}
++              />
++            </label>
++          </form>
++        </DialogPanel>
++      )}
++      {error || offline || (data && !ready) ? (
++        <p role="alert" className="px-6 pb-3 text-sm text-warning-foreground wrap-anywhere">
++          {error || gt`Project controls unavailable. Refresh the board and try again.`}
++        </p>
++      ) : settings?.paused && (!card || card.backlog) ? (
++        <p className="px-6 pb-3 text-sm text-muted-foreground">
++          <T>Paused. Work will start after you resume this project.</T>
++        </p>
++      ) : null}
++      <DialogFooter>
++        {!card ? (
++          <>
++            <Button variant="outline" disabled={!!busy} onClick={close}>
++              <T>Cancel</T>
++            </Button>
++            <Button type="submit" form="stoke-new-card" disabled={disabled || !title.trim()}>
++              {busy && <Spinner />}
++              <T>Add to backlog</T>
++            </Button>
++          </>
++        ) : stageFor(card) === "backlog" ? (
++          <>
++            <Button variant="outline" disabled={disabled} onClick={() => update("complete")}>
++              {busy === "complete" ? <Spinner /> : <CheckIcon />}
++              <T>Mark done</T>
++            </Button>
++            {!card.priority && (
++              <Button disabled={disabled} onClick={() => update("start")}>
++                {busy === "start" ? <Spinner /> : <ArrowUpIcon />}
++                <T>Run next</T>
++              </Button>
++            )}
++          </>
++        ) : (
++          <Button disabled={disabled} onClick={() => update("reopen")}>
++            {busy && <Spinner />}
++            <Undo2Icon />
++            <T>Return to backlog</T>
++          </Button>
++        )}
++      </DialogFooter>
++    </>
++  );
++}
++
++export function Board({ issues, sources, refresh, filtered, Status, Details }: Props) {
++  const gt = useGT();
++  const [create, setCreate] = useState<Source>();
++  const [selected, setSelected] = useState<string>();
++  const key = (card: InboxIssue) => `${card.feed.port}:${card.id}`;
++  const current = issues.find((card) => key(card) === selected);
++  const lanes = [
++    { stage: "backlog", label: gt`Backlog`, dot: "bg-muted-foreground/60" },
++    { stage: "working", label: gt`In progress`, dot: "bg-info" },
++    { stage: "review", label: gt`Review`, dot: "bg-warning" },
++    { stage: "done", label: gt`Done`, dot: "bg-success" },
++  ] as const;
++  function close() {
++    setCreate(undefined);
++    setSelected(undefined);
++  }
++  return (
++    <section className="@container space-y-4">
++      <div className="flex flex-wrap items-center gap-3">
++        <p className="min-w-0 flex-[1_1_16rem] text-xs leading-5 text-muted-foreground">
++          <T>
++            Stoke picks up the oldest card automatically. Your cards and reports come before scan
++            results.
++          </T>
++        </p>
++        {sources.length > 1 ? (
++          <Menu>
++            <MenuTrigger render={<Button size="sm" />}>
++              <PlusIcon />
++              <T>Add card</T>
++              <ChevronDownIcon />
++            </MenuTrigger>
++            <MenuPopup align="end">
++              {sources.map((source) => (
++                <MenuItem key={source.feed.port} onClick={() => setCreate(source)}>
++                  <ProjectLabel source={source} />
++                  {sources.some((s) => s !== source && s.projectName === source.projectName) && (
++                    <span className="max-w-48 truncate text-xs">{source.feed.root}</span>
++                  )}
++                </MenuItem>
++              ))}
++            </MenuPopup>
++          </Menu>
++        ) : (
++          <Button size="sm" disabled={!sources[0]} onClick={() => setCreate(sources[0])}>
++            <PlusIcon />
++            <T>Add card</T>
++          </Button>
++        )}
++      </div>
++      <div className="grid grid-cols-1 items-start gap-3 @lg:grid-cols-2 @min-[56rem]:grid-cols-4">
++        {lanes.map(({ stage, label, dot }) => {
++          const cards = issues.filter((card) => stageFor(card) === stage);
++          if (stage === "backlog")
++            cards.sort((a, b) => rank(a) - rank(b) || Date.parse(a.at) - Date.parse(b.at));
++          return (
++            <section key={stage} className="min-w-0 space-y-2 rounded-xl bg-muted/30 p-2">
++              <h2 className="flex items-center gap-2 px-1.5 py-1 text-sm font-medium">
++                <span aria-hidden className={cn("size-2 rounded-full", dot)} />
++                {label}
++                <span className="text-xs text-muted-foreground tabular-nums">{cards.length}</span>
++              </h2>
++              {cards.map((card) => (
++                <button
++                  type="button"
++                  key={key(card)}
++                  aria-haspopup="dialog"
++                  onClick={() => setSelected(key(card))}
++                  className="block w-full min-w-0 cursor-pointer space-y-2 rounded-lg border bg-background p-3 text-start hover:border-foreground/30 focus-visible:ring-2 focus-visible:ring-ring"
++                >
++                  <ProjectLabel source={card} />
++                  <span className="block text-sm leading-5 font-medium wrap-anywhere">
++                    {cardTitle(card)}
++                  </span>
++                  {stage === "backlog" ? (
++                    card.priority ? (
++                      <Badge variant="info">
++                        <T>Prioritized</T>
++                      </Badge>
++                    ) : card.id.startsWith("scan-") ? (
++                      <Badge variant="secondary">
++                        <T>Scan</T>
++                      </Badge>
++                    ) : null
++                  ) : (
++                    !card.manualCard && <Status issue={card} />
++                  )}
++                </button>
++              ))}
++              {!cards.length && (
++                <p className="py-5 text-center text-xs text-muted-foreground">
++                  {filtered ? <T>No matches</T> : <T>No cards</T>}
++                </p>
++              )}
++            </section>
++          );
++        })}
++      </div>
++      {(create || current) && (
++        <Dialog
++          open
++          onOpenChange={(open) => {
++            if (!open) close();
++          }}
++        >
++          <DialogPopup className={current ? "sm:max-w-2xl" : undefined}>
++            <DialogHeader>
++              <DialogTitle className="pe-6">
++                {current ? cardTitle(current) : <T>Add card</T>}
++              </DialogTitle>
++              <DialogDescription>{current?.projectName ?? create?.projectName}</DialogDescription>
++            </DialogHeader>
++            {current && (
++              <DialogPanel>
++                {!current.manualCard && <Status issue={current} />}
++                <Details issue={current} compact />
++              </DialogPanel>
++            )}
++            {create ? (
++              <CardActions source={create} close={close} refresh={refresh} />
++            ) : (
++              current &&
++              (stageFor(current) === "backlog" ||
++                (current.manualCard && stageFor(current) === "done")) && (
++                <CardActions source={current} card={current} close={close} refresh={refresh} />
++              )
++            )}
++          </DialogPopup>
++        </Dialog>
++      )}
++    </section>
++  );
++}
 diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
 new file mode 100644
-index 0000000..b1f1c82
+index 0000000..5e72c1b
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,1523 @@
+@@ -0,0 +1,1586 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -274,6 +641,7 @@ index 0000000..b1f1c82
 +  GitCommitHorizontalIcon,
 +  GitPullRequestIcon,
 +  InboxIcon,
++  KanbanIcon,
 +  MessagesSquareIcon,
 +  PauseIcon,
 +  PencilIcon,
@@ -286,6 +654,8 @@ index 0000000..b1f1c82
 +import { Badge } from "~/components/ui/badge";
 +import { Button } from "~/components/ui/button";
 +import { Textarea } from "~/components/ui/textarea";
++import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
++import { Board } from "./Board";
 +import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "~/components/ui/collapsible";
 +import {
 +  Empty,
@@ -551,7 +921,7 @@ index 0000000..b1f1c82
 +  );
 +}
 +
-+type InboxIssue = Issue & {
++export type InboxIssue = Issue & {
 +  refresh: () => void;
 +  project: ProjectFaviconProject & { fallbackProjects: readonly ProjectFaviconProject[] };
 +  projectName: string;
@@ -804,12 +1174,15 @@ index 0000000..b1f1c82
 +  );
 +}
 +
-+function IssueDetails({ issue }: { issue: InboxIssue }) {
++function IssueDetails({ issue, compact = false }: { issue: InboxIssue; compact?: boolean }) {
 +  const gt = useGT();
 +  const [view, setView] = useState<"reports" | "diff" | null>(null);
 +  const ids = commitIds(issue);
 +  return (
-+    <div className="min-w-0 space-y-4 px-4 pb-5 sm:ps-11 sm:pe-6">
++    <div className={cn("min-w-0 space-y-4", !compact && "px-4 pb-5 sm:ps-11 sm:pe-6")}>
++      {issue.description && issue.description !== issue.report?.evidence && (
++        <p className="text-sm whitespace-pre-wrap wrap-anywhere select-text">{issue.description}</p>
++      )}
 +      {(issue.brief || issue.transfer || issue.measurement || issue.pullRequest) && (
 +        <IssueBrief issue={issue} />
 +      )}
@@ -884,6 +1257,13 @@ index 0000000..b1f1c82
 +}
 +
 +function IssueStatus({ issue }: { issue: Issue }) {
++  if (issue.boardStage === "working" && !issue.transfer && !issue.waitingForInput) {
++    return (
++      <Badge variant="info">
++        <T>In progress</T>
++      </Badge>
++    );
++  }
 +  if (issue.transfer?.status === "ready" || !issue.transfer) {
 +    switch (issue.pullRequest?.status) {
 +      case "open":
@@ -1255,7 +1635,7 @@ index 0000000..b1f1c82
 +      >{gt`Activity unavailable for ${name}`}</div>
 +    );
 +  if (!data) return null;
-+  const run = data.active[0];
++  const run = data.active.find((task) => task.stage !== "schedule") ?? data.active[0];
 +  const settings = data.settings;
 +  const discovery = data.discovery;
 +  const paused = settings?.paused || data.state === "paused" || data.state === "draining";
@@ -1297,7 +1677,7 @@ index 0000000..b1f1c82
 +        : next
 +          ? gt`Next scan at ${next}`
 +          : discovery
-+            ? gt`Scan due when idle`
++            ? gt`Scan due`
 +            : null;
 +  const taskTitle =
 +    run && run.stage !== "schedule" ? (run.report?.title ?? issueTitle(run.title)) : null;
@@ -1316,6 +1696,11 @@ index 0000000..b1f1c82
 +            <span className="block text-sm leading-5 font-medium wrap-anywhere">{headline}</span>
 +          </span>
 +          <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
++            {run?.stage !== "schedule" && data.active.some((task) => task.stage === "schedule") && (
++              <span>
++                <T>Scanning</T>
++              </span>
++            )}
 +            {data.queued.length > 0 && <span>{gt`${data.queued.length} queued`}</span>}
 +            {headline !== label && (
 +              <span className="inline-flex items-center gap-1.5">
@@ -1367,7 +1752,7 @@ index 0000000..b1f1c82
 +                {data.cooldown ? <T>Retry</T> : <T>Next scan</T>}
 +              </dt>
 +              <dd className="mt-0.5 font-medium">
-+                {data.cooldown ? clockTime(data.cooldown) : (next ?? gt`When idle`)}
++                {data.cooldown ? clockTime(data.cooldown) : (next ?? gt`Due now`)}
 +              </dd>
 +            </div>
 +          )}
@@ -1396,16 +1781,18 @@ index 0000000..b1f1c82
 +        </dl>
 +        {run?.threadId && <OpenThread threadId={run.threadId} />}
 +        {run?.report && <ReportSource report={run.report} />}
-+        {data.active.slice(1).map((task) => (
-+          <div key={task.id} className="space-y-2 border-t pt-3">
-+            <p className="text-sm font-medium wrap-anywhere">
-+              {task.report?.title ?? issueTitle(task.title)}
-+            </p>
-+            {task.model && <p className="text-xs text-muted-foreground">{task.model}</p>}
-+            {task.threadId && <OpenThread threadId={task.threadId} />}
-+            {task.report && <ReportSource report={task.report} />}
-+          </div>
-+        ))}
++        {data.active
++          .filter((task) => task !== run)
++          .map((task) => (
++            <div key={task.id} className="space-y-2 border-t pt-3">
++              <p className="text-sm font-medium wrap-anywhere">
++                {task.report?.title ?? issueTitle(task.title)}
++              </p>
++              {task.model && <p className="text-xs text-muted-foreground">{task.model}</p>}
++              {task.threadId && <OpenThread threadId={task.threadId} />}
++              {task.report && <ReportSource report={task.report} />}
++            </div>
++          ))}
 +        {data.queued.length > 0 && (
 +          <div className="space-y-2 border-t pt-3">
 +            <h3 className="text-xs font-medium text-muted-foreground">
@@ -1562,6 +1949,7 @@ index 0000000..b1f1c82
 +    return { ...icon, key, candidates, fallbackProjects: groupIconFallbacks(candidates, icon) };
 +  });
 +  const [filter, setFilter] = useState<string>();
++  const [board, setBoard] = useState(false);
 +  const selected = projects.find((p) => p.key === filter);
 +  const projectName = (p: (typeof projects)[number]) =>
 +    p.repositoryIdentity?.displayName ?? p.title;
@@ -1572,6 +1960,8 @@ index 0000000..b1f1c82
 +    result.orders.some(
 +      (order) =>
 +        order.waitingForInput ||
++        order.boardStage === "working" ||
++        order.boardStage === "backlog" ||
 +        order.pullRequest?.status === "publishing" ||
 +        order.transfer?.status === "testing" ||
 +        order.transfer?.status === "recovering",
@@ -1606,40 +1996,63 @@ index 0000000..b1f1c82
 +    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
 +    .filter(
 +      (o) =>
-+        !term ||
-+        [
-+          `#${o.id}`,
-+          o.projectName,
-+          o.report?.title,
-+          o.report?.evidence,
-+          o.brief?.issue,
-+          o.brief?.fix,
-+          o.brief?.verification,
-+          ...(o.report?.files ?? []),
-+          o.title,
-+          o.reason,
-+          o.transfer?.message,
-+          o.pullRequest?.url,
-+          o.pullRequest?.message,
-+          ...o.commits,
-+          ...o.reports.map((r) => r.model + " " + r.summary),
-+        ]
-+          .join(" ")
-+          .toLowerCase()
-+          .includes(term),
++        (board || (!o.backlog && o.boardStage !== "backlog")) &&
++        (!term ||
++          [
++            `#${o.id}`,
++            o.projectName,
++            o.report?.title,
++            o.report?.evidence,
++            o.brief?.issue,
++            o.brief?.fix,
++            o.brief?.verification,
++            ...(o.report?.files ?? []),
++            o.title,
++            o.description,
++            o.reason,
++            o.transfer?.message,
++            o.pullRequest?.url,
++            o.pullRequest?.message,
++            ...o.commits,
++            ...o.reports.map((r) => r.model + " " + r.summary),
++          ]
++            .join(" ")
++            .toLowerCase()
++            .includes(term)),
 +    );
 +  const unfinished = (issue: Issue) =>
-+    issue.transfer
-+      ? issue.transfer.status !== "applied"
-+      : issue.failed || issue.active || issue.waitingForInput;
++    issue.boardStage
++      ? issue.boardStage !== "done"
++      : issue.transfer
++        ? issue.transfer.status !== "applied"
++        : issue.failed || issue.active || issue.waitingForInput;
 +  return (
 +    <section className="scrollbar-gutter-both min-h-0 min-w-0 flex-1 overflow-y-auto bg-background text-foreground">
-+      <div className="mx-auto flex w-full max-w-4xl flex-col gap-7 px-4 pt-5 pb-16 sm:px-8 sm:pt-8">
++      <div
++        className={cn(
++          "mx-auto flex w-full flex-col px-4 pt-5 pb-16 sm:px-8 sm:pt-8",
++          board ? "max-w-screen-2xl gap-4" : "max-w-4xl gap-7",
++        )}
++      >
 +        <header className="flex flex-wrap items-center gap-3">
 +          <div className="me-auto min-w-0">
-+            <h1 className="mt-1 text-2xl font-semibold tracking-tight">
-+              <T>Inbox</T>
-+            </h1>
++            <h1 className="sr-only">{board ? <T>Board</T> : <T>Inbox</T>}</h1>
++            <ToggleGroup
++              aria-label={gt`Stoke view`}
++              value={[board ? "board" : "inbox"]}
++              onValueChange={(next) => {
++                if (next.length) setBoard(next[0] === "board");
++              }}
++            >
++              <Toggle value="inbox">
++                <InboxIcon />
++                <T>Inbox</T>
++              </Toggle>
++              <Toggle value="board">
++                <KanbanIcon />
++                <T>Board</T>
++              </Toggle>
++            </ToggleGroup>
 +          </div>
 +          <Menu>
 +            <MenuTrigger render={<Button variant="outline" size="sm" />}>
@@ -1711,9 +2124,10 @@ index 0000000..b1f1c82
 +            refreshing={isPending}
 +          />
 +        )}
-+        {sources.map(({ feed, project, projectName }) => (
-+          <AgentActivity key={feed.port} feed={feed} project={project} name={projectName} />
-+        ))}
++        {(!board || selected) &&
++          sources.map(({ feed, project, projectName }) => (
++            <AgentActivity key={feed.port} feed={feed} project={project} name={projectName} />
++          ))}
 +        {(error || unavailable.length > 0) && (
 +          <div role="alert" className="flex items-center gap-3 rounded-lg border p-4 text-sm">
 +            <CircleAlertIcon className="size-4 shrink-0 text-warning-foreground" />
@@ -1738,7 +2152,19 @@ index 0000000..b1f1c82
 +            <T>Loading issues…</T>
 +          </div>
 +        )}
-+        {data &&
++        {board && sources.length > 0 && (
++          <Board
++            key={selected?.key ?? "all"}
++            sources={sources.filter((s) => !s.result.offline)}
++            issues={issues}
++            refresh={refresh}
++            filtered={Boolean(term)}
++            Status={IssueStatus}
++            Details={IssueDetails}
++          />
++        )}
++        {(!board || !sources.length) &&
++          data &&
 +          !error &&
 +          !issues.length &&
 +          !unavailable.length &&
@@ -1765,18 +2191,22 @@ index 0000000..b1f1c82
 +              </EmptyHeader>
 +            </Empty>
 +          )}
-+        <Issues items={issues.filter(unfinished)} attention />
-+        <Issues items={issues.filter((issue) => !unfinished(issue))} attention={false} />
++        {!board && (
++          <>
++            <Issues items={issues.filter(unfinished)} attention />
++            <Issues items={issues.filter((issue) => !unfinished(issue))} attention={false} />
++          </>
++        )}
 +      </div>
 +    </section>
 +  );
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/history.ts b/apps/web/src/projectExtensions/stoke/history.ts
 new file mode 100644
-index 0000000..e7b6c96
+index 0000000..faaef1e
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/history.ts
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,214 @@
 +import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 +import * as Effect from "effect/Effect";
 +import { Atom } from "effect/reactivity";
@@ -1815,6 +2245,11 @@ index 0000000..e7b6c96
 +});
 +
 +const Order = Schema.Struct({
++  boardStage: Schema.optional(Schema.Literals(["backlog", "working", "review", "done"])),
++  backlog: Schema.optional(Schema.Boolean),
++  manualCard: Schema.optional(Schema.Boolean),
++  priority: Schema.optional(Schema.Boolean),
++  description: Schema.optional(Schema.String),
 +  pullRequest: Schema.optional(
 +    Schema.NullOr(
 +      Schema.Struct({

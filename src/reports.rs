@@ -40,6 +40,30 @@ fn validate_files(files: &[String], policies: &[Policy]) -> Result<()> {
 }
 
 pub fn submit(cfg: &Config, input: Input) -> Result<()> {
+    println!("{}", enqueue(cfg, input, false)?);
+    Ok(())
+}
+
+pub fn card(cfg: &Config, title: String, description: String, thread: bool) -> Result<V> {
+    let evidence = if description.trim().is_empty() {
+        title.clone()
+    } else {
+        description
+    };
+    enqueue(
+        cfg,
+        Input {
+            project: cfg.repository.clone(),
+            title,
+            evidence,
+            files: Vec::new(),
+            key: None,
+        },
+        !thread,
+    )
+}
+
+fn enqueue(cfg: &Config, input: Input, from_ui: bool) -> Result<V> {
     let project = input.project.replace('\\', "/");
     ensure!(
         [
@@ -54,9 +78,9 @@ pub fn submit(cfg: &Config, input: Input) -> Result<()> {
     let title = input.title.trim();
     let evidence = input.evidence.trim();
     ensure!(
-        (1..=180).contains(&title.len())
+        (1..=180).contains(&title.chars().count())
             && !title.contains(['\n', '\r'])
-            && (1..=8000).contains(&evidence.len())
+            && (1..=8000).contains(&evidence.chars().count())
             && input.files.len() <= 16,
         "provide a short title and evidence"
     );
@@ -97,7 +121,8 @@ pub fn submit(cfg: &Config, input: Input) -> Result<()> {
     let id = format!("report-{}", &hash[..12]);
     let path = cfg.state.join("reports").join(format!("{id}.json"));
     let mut report = json!({"id":id,"focus":"auto","title":title,"evidence":evidence,"files":files,"created_at":Utc::now()});
-    if let Ok(thread) = std::env::var("T3CODE_THREAD_ID")
+    if !from_ui
+        && let Ok(thread) = std::env::var("T3CODE_THREAD_ID")
         && Regex::new("^[a-zA-Z0-9_-]{1,128}$")?.is_match(&thread)
     {
         report["thread_id"] = thread.into();
@@ -110,15 +135,11 @@ pub fn submit(cfg: &Config, input: Input) -> Result<()> {
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => true,
         Err(e) => return Err(e.into()),
     };
-    println!(
-        "{}",
-        json!({"project":cfg.repository,"id":id,"title":title,"duplicate":duplicate})
-    );
-    Ok(())
+    Ok(json!({"project":cfg.repository,"id":id,"title":title,"duplicate":duplicate}))
 }
 
 pub fn collect(cfg: &Config, db: &mut Db) -> Result<bool> {
-    let mut added = false;
+    let mut additions = Vec::new();
     for entry in fs::read_dir(cfg.state.join("reports"))? {
         let path = entry?.path();
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -143,11 +164,16 @@ pub fn collect(cfg: &Config, db: &mut Db) -> Result<bool> {
         );
         item.focus = r["focus"].as_str().unwrap_or("auto").to_owned();
         item.publish_to = cfg.auto_pr.clone();
+        item.order["at"] = r["created_at"].clone();
         item.order["report"] = r;
-        db.items.insert(0, item);
-        added = true;
+        additions.push(item);
     }
-    Ok(added)
+    if additions.is_empty() {
+        return Ok(false);
+    }
+    additions.sort_by(|a, b| b.order["at"].as_str().cmp(&a.order["at"].as_str()));
+    db.items.splice(0..0, additions);
+    Ok(true)
 }
 
 #[cfg(test)]

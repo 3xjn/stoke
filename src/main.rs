@@ -1,4 +1,5 @@
 mod agents;
+mod board;
 mod engine;
 mod git;
 mod project;
@@ -59,6 +60,11 @@ enum Action {
     Status,
     /// Queue a local finding, even when the worker is offline.
     ReportIssue(reports::Input),
+    /// Manage a project's Stoke board.
+    Backlog {
+        #[command(subcommand)]
+        command: board::Command,
+    },
     /// Seed a new installation from an exported Inbox snapshot. Never imports approval tokens.
     Import { file: PathBuf },
     /// Ask the daemon to finish its current job and exit.
@@ -128,6 +134,8 @@ struct Db {
     next_overlap_check: DateTime<Utc>,
     #[serde(default)]
     active: Option<V>,
+    #[serde(skip)]
+    scouting: Option<V>,
     #[serde(default)]
     discovery_error: String,
     #[serde(default)]
@@ -239,6 +247,9 @@ fn main() -> Result<()> {
         _ => {}
     }
     let mut hub = registry::Hub::load(&std::path::absolute(path)?)?;
+    if let Action::Backlog { command } = args.command {
+        return board::cli(&hub, command);
+    }
     if matches!(args.command, Action::Serve) {
         return hub.serve();
     }
@@ -345,19 +356,34 @@ impl Worker {
         let db = Arc::new(Mutex::new(db));
         let cfg = Arc::new(cfg);
         let (c, d, s) = (cfg.clone(), db.clone(), stop.clone());
-        let worker = std::thread::spawn(move || -> Result<()> {
-            while !s.load(Ordering::Acquire) && !drain.try_exists()? {
-                if let Err(e) = engine::tick(&c, &d) {
-                    eprintln!("{} worker: {e:#}", Utc::now());
-                    let mut state = d.lock().unwrap();
-                    state.active = None;
-                    c.save(&state)?;
-                    drop(state);
-                    std::thread::sleep(Duration::from_secs(10));
+        let worker = std::thread::spawn(move || {
+            // The worker lock covers both loops until any in-flight jobs finish.
+            let running = || !s.load(Ordering::Acquire) && !drain.exists();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while running() {
+                        if let Err(e) = engine::scout(&c, &d) {
+                            eprintln!("{} investigator: {e:#}", Utc::now());
+                            std::thread::sleep(Duration::from_secs(10));
+                        }
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                });
+                while running() {
+                    if let Err(e) = engine::tick(&c, &d) {
+                        eprintln!("{} worker: {e:#}", Utc::now());
+                        let mut state = d.lock().unwrap();
+                        state.active = None;
+                        if let Err(error) = c.save(&state) {
+                            eprintln!("{} saving state: {error:#}", Utc::now());
+                        }
+                        drop(state);
+                        std::thread::sleep(Duration::from_secs(10));
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
                 }
-                std::thread::sleep(Duration::from_secs(2));
-            }
-            Ok(())
+                Ok(())
+            })
         });
         Ok(Self {
             _lock: lock,

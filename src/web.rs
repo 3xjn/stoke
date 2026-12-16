@@ -87,6 +87,7 @@ pub fn activity(c: &Config, db: &Db) -> V {
     let active: Vec<_> = db
         .active
         .iter()
+        .chain(db.scouting.iter())
         .cloned()
         .map(|mut a| {
             if let Some(id) = db
@@ -159,6 +160,7 @@ fn token(secret: &str, i: &Item, action: &str) -> String {
 
 fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
     let mut o = i.order.clone();
+    board::annotate(i, &mut o);
     let active = db.active.as_ref().filter(|a| a["id"] == i.id());
     o["active"] = json!(
         active.is_some() || matches!(i.stage, Stage::Queued | Stage::Checking | Stage::Apply)
@@ -318,6 +320,17 @@ pub fn handle(mut req: Request, c: &Config, d: &Shared, secret: &str) -> Result<
             body["settings"] = Work::load(c)?.public(c, secret);
             (200, body)
         }
+        (Method::Post, ["", "api", "history", "board"]) => {
+            let mut raw = Vec::new();
+            req.as_reader().take(65537).read_to_end(&mut raw)?;
+            if raw.len() > 65536 {
+                return respond(req, 413, json!({"error":"Card too large"}));
+            }
+            match board::change(c, d, secret, &raw) {
+                Ok(receipt) => (200, receipt),
+                Err(err) => (409, json!({"error":err.to_string()})),
+            }
+        }
         (Method::Post, ["", "api", "history", "settings"]) => {
             let mut raw = Vec::new();
             req.as_reader().take(16385).read_to_end(&mut raw)?;
@@ -335,7 +348,14 @@ pub fn handle(mut req: Request, c: &Config, d: &Shared, secret: &str) -> Result<
         }
         (Method::Get, ["", "api", "history"]) => {
             let base = git::head(&c.repo, &c.branch).unwrap_or_default();
-            let db = d.lock().unwrap().clone();
+            let db = {
+                let mut db = d.lock().unwrap();
+                // Agents can add cards while the execution worker is waiting for T3.
+                if reports::collect(c, &mut db)? {
+                    c.save(&db)?;
+                }
+                db.clone()
+            };
             (
                 200,
                 V::Array(

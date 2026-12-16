@@ -15,16 +15,47 @@ pub(crate) fn progress(
     Ok(())
 }
 
-fn discover(c: &Config, d: &Shared, base: &str) -> Result<()> {
+pub fn scout(c: &Config, d: &Shared) -> Result<()> {
+    if d.lock().unwrap().next > Utc::now() || Work::load(c)?.paused {
+        return Ok(());
+    }
+    let base = git::head(&c.repo, &c.branch)?;
+    discover_with(c, d, |prior, goal, google| {
+        let dir = git::checkout(&c.repo, &base)?;
+        agents::discover(dir.path(), prior, google, goal, &c.available)
+    })
+}
+
+fn discover_with(
+    c: &Config,
+    d: &Shared,
+    scan: impl Fn(&str, &str, bool) -> Result<Option<V>>,
+) -> Result<()> {
+    let activity = |model: &str| {
+        json!({
+            "id":"schedule","title":"Looking for new work","stage":"schedule","model":model
+        })
+    };
     let (prior, goal) = {
         let mut db = d.lock().unwrap();
         let work = Work::load(c)?;
-        if work.paused {
+        if work.paused
+            || db.scouting.is_some()
+            || db.next > Utc::now()
+            || c.state.join("drain").exists()
+        {
             return Ok(());
         }
+        // Reserve the next time before calling a provider. A restart won't repeat this scan.
         db.next = Utc::now() + chrono::Duration::minutes(c.minutes);
         db.scans += 1;
         db.discovery_error.clear();
+        c.save(&db)?;
+        db.scouting = Some(activity(if c.gemini_discovery {
+            agents::GEMINI
+        } else {
+            agents::SONNET
+        }));
         let prior = db
             .items
             .iter()
@@ -34,48 +65,33 @@ fn discover(c: &Config, d: &Shared, base: &str) -> Result<()> {
             .join("\n");
         (prior, work.goal)
     };
-    progress(
-        c,
-        d,
-        "schedule",
-        "Looking for new work",
-        "schedule",
-        if c.gemini_discovery {
-            agents::GEMINI
-        } else {
-            agents::SONNET
-        },
-    )?;
-    let scan = |google| {
-        git::checkout(&c.repo, base)
-            .and_then(|dir| agents::discover(dir.path(), &prior, google, &goal, &c.available))
+    let current = || -> Result<bool> {
+        let work = Work::load(c)?;
+        Ok(!work.paused && work.goal == goal && !c.state.join("drain").try_exists()?)
     };
-    let result = match scan(c.gemini_discovery) {
-        Err(e) if c.gemini_discovery => {
+    let result = match scan(&prior, &goal, c.gemini_discovery) {
+        Err(e) if c.gemini_discovery && current().unwrap_or(false) => {
             eprintln!("Gemini discovery unavailable: {e}. Trying Sonnet.");
-            progress(
-                c,
-                d,
-                "schedule",
-                "Looking for new work",
-                "schedule",
-                agents::SONNET,
-            )?;
-            scan(false)
+            d.lock().unwrap().scouting = Some(activity(agents::SONNET));
+            scan(&prior, &goal, false)
         }
         v => v,
     };
     let mut db = d.lock().unwrap();
-    db.active = None;
+    db.scouting = None;
+    if !current()? {
+        return Ok(());
+    }
     match result {
         Ok(Some(task)) => {
             let title = task["title"].as_str().context("missing scan title")?;
             let evidence = task["evidence"].as_str().context("missing scan evidence")?;
-            if Work::load(c)?.goal == goal
-                && !db
-                    .items
-                    .iter()
-                    .any(|i| i.title().eq_ignore_ascii_case(title) || i.evidence == evidence)
+            // Cards and worker updates can arrive during the scan. Merge against live state.
+            reports::collect(c, &mut db)?;
+            if !db
+                .items
+                .iter()
+                .any(|i| i.title().eq_ignore_ascii_case(title) || i.evidence == evidence)
             {
                 let mut item = Item::new(&format!("scan-{}", nonce()), title, evidence.into());
                 item.focus = task["check"].as_str().context("missing method")?.into();
@@ -305,52 +321,69 @@ pub fn tick(c: &Config, d: &Shared) -> Result<()> {
             db.next_overlap_check = Utc::now() + chrono::Duration::seconds(45);
             changed |= reconcile::schedule(c, &mut db, &base);
         }
+        let pending = next_job(&db, paused, Utc::now());
+        let job = pending.map(|index| {
+            let item = &mut db.items[index];
+            if item.stage == Stage::Queued {
+                item.order["started"] = true.into();
+                item.order.as_object_mut().unwrap().remove("priority");
+                changed = true;
+            }
+            item.clone()
+        });
         if changed {
             c.save(&db)?;
         }
-        let now = Utc::now();
-        let pending = next_job(&db, paused, now).cloned();
-        if pending.is_none() && (paused || now < db.next) {
-            return Ok(());
-        }
-        pending
+        job
     };
-    match job {
-        Some(item) => advance(c, d, item, &base),
-        None => discover(c, d, &base),
+    if let Some(item) = job {
+        advance(c, d, item, &base)?;
     }
+    Ok(())
 }
 
-// A parked turn keeps its thread and run ID. Check it briefly between jobs,
-// without putting it ahead of queued work or an overdue discovery scan.
-fn next_job(db: &Db, paused: bool, now: DateTime<Utc>) -> Option<&Item> {
-    [Stage::Apply, Stage::Queued, Stage::Checking]
-        .into_iter()
-        .filter(|stage| !paused || *stage == Stage::Apply)
-        .find_map(|stage| {
-            db.items
-                .iter()
-                .rev()
-                .find(|i| i.stage == stage && i.check_input_at.is_none())
+// A click on Apply takes precedence. Explicit cards outrank new goal findings.
+// Continue repairs before taking fresh work, unless someone selected "Run next".
+fn next_job(db: &Db, paused: bool, now: DateTime<Utc>) -> Option<usize> {
+    db.items
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(index, i)| {
+            let priority = match i.stage {
+                Stage::Apply => 0,
+                _ if paused => return None,
+                Stage::Queued if i.check_input_at.is_some_and(|at| at > now) => return None,
+                Stage::Queued if i.order["priority"] == true => 1,
+                Stage::Queued if i.check_input_at.is_some() => 5,
+                Stage::Queued
+                    if i.order["started"] == true
+                        || i.pending.is_some()
+                        || i.reconciling.is_some() =>
+                {
+                    2
+                }
+                Stage::Queued if !i.id().starts_with("scan-") => 3,
+                Stage::Checking => 4,
+                Stage::Queued => 6,
+                _ => return None,
+            };
+            Some((index, priority, i))
         })
-        .or_else(|| {
-            if paused || now >= db.next {
-                return None;
-            }
-            db.items
-                .iter()
-                .filter(|i| {
-                    i.stage == Stage::Queued && i.check_input_at.is_some_and(|at| at <= now)
-                })
-                .min_by_key(|i| i.check_input_at)
+        .min_by_key(|(_, priority, i)| {
+            let at = i
+                .check_input_at
+                .or_else(|| i.order["at"].as_str()?.parse::<DateTime<Utc>>().ok());
+            (*priority, at)
         })
+        .map(|(index, _, _)| index)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn parked_approvals_yield_to_work_and_discovery() {
+    fn parked_approvals_yield_to_work_but_not_an_independent_scan() {
         let now = Utc::now();
         let mut parked = Item::new("waiting", "waiting", String::new());
         parked.check_input_at = Some(now);
@@ -361,14 +394,93 @@ mod tests {
         };
         assert!(next_job(&db, false, now - chrono::Duration::seconds(1)).is_none());
         assert!(next_job(&db, true, now).is_none());
-        assert_eq!(next_job(&db, false, now).unwrap().id(), "waiting");
+        assert_eq!(db.items[next_job(&db, false, now).unwrap()].id(), "waiting");
         db.next = now;
-        assert!(next_job(&db, false, now).is_none());
+        assert_eq!(next_job(&db, false, now), Some(0));
         db.items.insert(0, Item::new("new", "new", String::new()));
-        assert_eq!(next_job(&db, false, now).unwrap().id(), "new");
+        assert_eq!(db.items[next_job(&db, false, now).unwrap()].id(), "new");
         db.items[0].stage = Stage::Checking;
-        assert_eq!(next_job(&db, false, now).unwrap().id(), "new");
+        assert_eq!(db.items[next_job(&db, false, now).unwrap()].id(), "new");
         db.items[0].stage = Stage::Apply;
-        assert_eq!(next_job(&db, true, now).unwrap().id(), "new");
+        assert_eq!(db.items[next_job(&db, true, now).unwrap()].id(), "new");
+    }
+
+    #[test]
+    fn submitted_work_is_fifo_and_can_be_prioritized() {
+        let now = Utc::now();
+        let mut db = Db::default();
+        for id in ["scan-1", "report-1", "report-2", "scan-2"] {
+            let mut item = Item::new(id, id, String::new());
+            item.order["at"] = json!(now + chrono::Duration::minutes(db.items.len() as i64));
+            db.items.push(item);
+        }
+        assert_eq!(next_job(&db, false, now), Some(1));
+        db.items[3].order["priority"] = true.into();
+        assert_eq!(next_job(&db, false, now), Some(3));
+        assert!(next_job(&db, true, now).is_none());
+        db.items[3].order["priority"] = false.into();
+        db.items[1].stage = Stage::Ready;
+        db.items[2].stage = Stage::Clear;
+        assert_eq!(next_job(&db, false, now), Some(0));
+    }
+
+    #[test]
+    fn investigator_merges_with_busy_worker_and_respects_schedule() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let c = Config {
+            name: "test".into(),
+            repo: tmp.path().into(),
+            repository: "demo".into(),
+            branch: "main".into(),
+            state: tmp.path().into(),
+            minutes: 30,
+            port: 4030,
+            gemini_discovery: false,
+            auto_pr: None,
+            t3_bridge: PathBuf::new(),
+            available: settings::defaults(),
+        };
+        c.validate()?;
+        let mut db = c.read()?;
+        db.active = Some(json!({"id":"current"}));
+        db.items
+            .push(Item::new("manual", "submitted task", String::new()));
+        db.next = Utc::now();
+        let d = Arc::new(Mutex::new(db));
+        let task = || {
+            Ok(Some(
+                json!({"title":"candidate","check":"project","evidence":"example"}),
+            ))
+        };
+        discover_with(&c, &d, |prior, _, _| {
+            assert!(prior.contains("submitted task"));
+            discover_with(&c, &d, |_, _, _| panic!("overlapping discovery"))?;
+            let mut db = d.lock().unwrap();
+            assert_eq!(db.active.as_ref().unwrap()["id"], "current");
+            assert!(db.scouting.is_some());
+            db.items[0].stage = Stage::Ready;
+            task()
+        })?;
+        assert!(d.lock().unwrap().scouting.is_none());
+        let saved = c.read()?;
+        assert_eq!(saved.active.unwrap()["id"], "current");
+        assert_eq!(saved.items[1].stage, Stage::Ready);
+        assert_eq!(saved.items[0].title(), "candidate");
+        assert_eq!(saved.scans, 1);
+        discover_with(&c, &d, |_, _, _| panic!("early scan"))?;
+        d.lock().unwrap().next = Utc::now();
+        discover_with(&c, &d, |_, _, _| task())?;
+        assert_eq!(c.read()?.items.len(), 2);
+        d.lock().unwrap().next = Utc::now();
+        discover_with(&c, &d, |_, _, _| {
+            Work::update(&c, None, Some(true))?;
+            Ok(Some(
+                json!({"title":"stale","check":"project","evidence":"discard"}),
+            ))
+        })?;
+        assert_eq!(c.read()?.items.len(), 2);
+        d.lock().unwrap().next = Utc::now();
+        discover_with(&c, &d, |_, _, _| panic!("paused scan"))?;
+        Ok(())
     }
 }
