@@ -189,6 +189,9 @@ struct Item {
     focus: String,
     project_goal: Option<String>,
     reviewed_scope: String,
+    // Only valid for this session's explicitly queued local approvals.
+    #[serde(skip)]
+    apply_tip: Option<String>,
     publish_to: Option<String>,
     publication: Option<publish::Approval>,
     pending: Option<t3::Turn>,
@@ -210,6 +213,12 @@ impl Item {
             ])
             .to_string(),
         )
+    }
+    fn approved_base(&self) -> &str {
+        if self.stage == Stage::Apply {
+            return self.apply_tip.as_deref().unwrap_or(&self.base);
+        }
+        &self.base
     }
     fn scope_verified(&self) -> bool {
         !self.reviewed_scope.is_empty() && self.reviewed_scope == self.scope_key()

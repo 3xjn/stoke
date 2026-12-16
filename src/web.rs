@@ -298,6 +298,7 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
                     )?,
                 "target changed"
             );
+            item.apply_tip = None;
             item.stage = Stage::Apply;
         }
         ("retry-recovery", Stage::Blocked) => {

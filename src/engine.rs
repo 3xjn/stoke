@@ -185,7 +185,10 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
             "Local Apply is disabled for GitHub merge projects"
         );
         ensure!(item.scope_verified(), "Task or patch changed after review");
-        ensure!(item.base == base, "Target changed. Rechecking the patch.");
+        ensure!(
+            item.approved_base() == base,
+            "Target changed. Rechecking the patch."
+        );
         progress(c, d, item.id(), item.title(), "apply", "")?;
         item.commit = git::apply(
             repo,
@@ -313,6 +316,7 @@ fn advance(c: &Config, d: &Shared, mut item: Item, base: &str) -> Result<()> {
     let applying = item.stage == Stage::Apply;
     let was_waiting = item.check_input_at.is_some();
     let result = investigate(c, d, &mut item, base);
+    let result_ok = result.is_ok();
     if result.is_err() || item.pending.is_none() {
         item.check_input_at = None;
     }
@@ -352,9 +356,34 @@ fn advance(c: &Config, d: &Shared, mut item: Item, base: &str) -> Result<()> {
         .iter()
         .position(|i| i.id() == item.id())
         .context("job disappeared")?;
+    if applying && item.stage == Stage::Applied && result_ok {
+        advance_approvals(&mut db, base, &item);
+    }
+    item.apply_tip = None;
     db.items[index] = item;
     db.active = None;
     c.save(&db)
+}
+
+// Only follow the exact commit we just tested and landed. Unrelated HEAD
+// changes and overlapping paths still require a fresh review and click.
+fn advance_approvals(db: &mut Db, base: &str, landed: &Item) {
+    for next in &mut db.items {
+        if next.stage == Stage::Apply
+            && next.id() != landed.id()
+            && next.approved_base() == base
+            && next.scope_verified()
+            && next.resolution.is_none()
+            && !next.files.is_empty()
+            && !landed.files.is_empty()
+            && !next
+                .files
+                .iter()
+                .any(|a| landed.files.iter().any(|b| a.eq_ignore_ascii_case(b)))
+        {
+            next.apply_tip = Some(landed.commit.clone());
+        }
+    }
 }
 
 pub fn tick(c: &Config, d: &Shared) -> Result<()> {
@@ -381,7 +410,7 @@ pub fn tick(c: &Config, d: &Shared) -> Result<()> {
         for i in &mut db.items {
             if matches!(i.stage, Stage::Ready | Stage::Apply)
                 && !publish::pending(c, i)
-                && (i.base != base || !i.scope_verified())
+                && (i.approved_base() != base || !i.scope_verified())
             {
                 if let Some(commit) = git::landed(&c.repo, &base, &i.source)? {
                     i.commit = commit;
@@ -501,6 +530,39 @@ fn next_job(db: &Db, paused: bool, now: DateTime<Utc>) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn approved_batch_only_follows_our_own_disjoint_commits() -> Result<()> {
+        let mut db = Db::default();
+        for id in ["a", "b", "c", "A", "stale", "not-queued", "resolved"] {
+            let mut i = Item::new(id, id, String::new());
+            i.base = "original".into();
+            i.stage = Stage::Apply;
+            i.files = vec![id.into()];
+            i.reviewed_scope = i.scope_key();
+            db.items.push(i);
+        }
+        db.items[4].patch = "changed".into();
+        db.items[5].stage = Stage::Ready;
+        db.items[6].resolution = Some(Resolution::default());
+        let mut first = db.items[0].clone();
+        first.commit = "first".into();
+        advance_approvals(&mut db, "original", &first);
+        assert_eq!(db.items[1].approved_base(), "first");
+        assert!(
+            db.items[3..]
+                .iter()
+                .all(|i| i.approved_base() == "original")
+        );
+        let mut second = db.items[1].clone();
+        second.commit = "second".into();
+        advance_approvals(&mut db, "first", &second);
+        assert_eq!(db.items[2].approved_base(), "second");
+        assert!(db.items[2].scope_verified());
+        let restored: Db = serde_json::from_slice(&serde_json::to_vec(&db)?)?;
+        assert_eq!(restored.items[2].approved_base(), "original");
+        Ok(())
+    }
+
     #[test]
     fn remote_target_preserves_local_state_and_is_available_to_verification() -> Result<()> {
         use git::git;

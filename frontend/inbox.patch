@@ -618,10 +618,10 @@ index 0000000..3ad870d
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
 new file mode 100644
-index 0000000..6243a3f
+index 0000000..b0a2d87
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,1632 @@
+@@ -0,0 +1,1691 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -935,6 +935,77 @@ index 0000000..6243a3f
 +  feed: Feed;
 +};
 +
++async function queueFix(issue: InboxIssue, action: "apply" | "retry-recovery", token: string) {
++  try {
++    const response = await fetch(
++      `http://127.0.0.1:${issue.feed.port}/api/history/${encodeURIComponent(issue.id)}/${action}`,
++      {
++        method: "POST",
++        body: token,
++        credentials: "omit",
++        redirect: "error",
++        referrerPolicy: "no-referrer",
++        signal: AbortSignal.timeout(10000),
++      },
++    );
++    return response.status === 202;
++  } catch {
++    return false;
++  }
++}
++
++function ApplyAll({ issues, refresh }: { issues: readonly InboxIssue[]; refresh: () => void }) {
++  const gt = useGT();
++  const [sending, setSending] = useState(false);
++  const [receipt, setReceipt] = useState<{ queued: number; total: number }>();
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Clear transient feedback after the worker refresh.
++  useEffect(() => {
++    if (!receipt) return;
++    const timer = window.setTimeout(() => setReceipt(undefined), 5000);
++    return () => window.clearTimeout(timer);
++  }, [receipt]);
++  const ready = issues.flatMap((issue) =>
++    !issue.active && issue.transfer?.status === "ready" && issue.transfer.token
++      ? [{ issue, token: issue.transfer.token }]
++      : [],
++  );
++  async function submit() {
++    if (sending || receipt || !ready.length) return;
++    setSending(true);
++    setReceipt(undefined);
++    const results = await Promise.all(
++      ready.map(({ issue, token }) => queueFix(issue, "apply", token)),
++    );
++    setReceipt({ queued: results.filter(Boolean).length, total: results.length });
++    setSending(false);
++    refresh();
++  }
++  if (!ready.length && !sending && !receipt) return null;
++  return (
++    <>
++      {!receipt && (ready.length > 0 || sending) && (
++        <Button
++          size="sm"
++          variant="outline"
++          disabled={sending}
++          onClick={submit}
++          title={gt`Queue visible ready fixes as local commits. Each fix is retested.`}
++        >
++          {sending ? <Spinner /> : <CheckIcon />}
++          {sending ? <T>Queuing...</T> : gt`Apply all (${ready.length})`}
++        </Button>
++      )}
++      {receipt && (
++        <span role="status" className="text-xs text-muted-foreground">
++          {receipt.queued === receipt.total
++            ? gt`Queued ${receipt.total} locally`
++            : gt`Queued ${receipt.queued} of ${receipt.total}. Check remaining fixes.`}
++        </span>
++      )}
++    </>
++  );
++}
++
 +function ApplyFix({
 +  issue,
 +  transfer,
@@ -965,22 +1036,7 @@ index 0000000..6243a3f
 +  async function submit() {
 +    if (!token || request === "sending" || request === "queued") return;
 +    setRequest("sending");
-+    try {
-+      const response = await fetch(
-+        `http://127.0.0.1:${issue.feed.port}/api/history/${encodeURIComponent(issue.id)}/${action}`,
-+        {
-+          method: "POST",
-+          body: token,
-+          credentials: "omit",
-+          redirect: "error",
-+          referrerPolicy: "no-referrer",
-+          signal: AbortSignal.timeout(10000),
-+        },
-+      );
-+      setRequest(response.status === 202 ? "queued" : "error");
-+    } catch {
-+      setRequest("error");
-+    }
++    setRequest((await queueFix(issue, action, token)) ? "queued" : "error");
 +    refresh();
 +  }
 +
@@ -2140,6 +2196,9 @@ index 0000000..6243a3f
 +              ))}
 +            </MenuPopup>
 +          </Menu>
++          {!error && (
++            <ApplyAll key={JSON.stringify([filter, term])} issues={issues} refresh={refresh} />
++          )}
 +          <div className="flex min-w-0 items-center gap-2">
 +            <div className="w-48 max-w-full">
 +              <InputGroup>
