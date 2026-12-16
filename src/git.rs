@@ -1,0 +1,1052 @@
+use crate::{Policy, Resolution, resolve};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    collections::HashSet,
+    io::{Read, Seek, SeekFrom, Write},
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+fn command(program: &str, dir: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(dir)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        cmd.env_remove(name);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+pub(crate) fn run(dir: &Path, index: Option<&Path>, args: &[&str], input: &str) -> Result<String> {
+    let mut cmd = command("git", dir);
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    if !input.is_empty() {
+        let mut f = tempfile::tempfile()?;
+        f.write_all(input.as_bytes())?;
+        f.rewind()?;
+        cmd.stdin(f);
+    }
+    let out = cmd.args(args).output().context("starting Git")?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {:.800}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    run(dir, None, args, "")
+}
+
+fn revision(dir: &Path) -> Result<String> {
+    Ok(git(dir, &["rev-parse", "--verify", "HEAD"])?
+        .trim()
+        .to_owned())
+}
+
+pub fn head(repo: &Path, branch: &str) -> Result<String> {
+    let current = git(repo, &["symbolic-ref", "--quiet", "HEAD"])?;
+    ensure!(
+        current.trim() == format!("refs/heads/{branch}"),
+        "Switch to {branch} before applying this fix."
+    );
+    revision(repo)
+}
+
+/// Disallow linked object stores and remove the source remote before handing
+/// a checkout to a worker. Uncommitted changes never enter the clone.
+pub fn checkout(repo: &Path, head: &str) -> Result<TempDir> {
+    ensure!(
+        matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Expected a full commit ID"
+    );
+    let dir = tempfile::Builder::new().prefix("stoke-").tempdir()?;
+    let source = std::path::absolute(repo)?;
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--no-local",
+            "--no-checkout",
+            "--quiet",
+            "--",
+            source.to_str().context("Non-UTF-8 repository path")?,
+            ".",
+        ],
+    )?;
+    git(dir.path(), &["checkout", "--detach", "--quiet", head])?;
+    git(dir.path(), &["remote", "remove", "origin"])?;
+    ensure!(
+        revision(dir.path())? == head,
+        "Unexpected checkout revision"
+    );
+    Ok(dir)
+}
+
+fn check_policy(policy: &Policy) -> Result<()> {
+    let valid = match policy.focus.as_str() {
+        "project" => policy.packages.is_empty(),
+        "validation" => policy.packages == ["kiln-ir"],
+        "performance" | "differential" => {
+            !policy.packages.is_empty()
+                && policy
+                    .packages
+                    .iter()
+                    .all(|name| matches!(name.as_str(), "kiln-ir" | "kiln-opt" | "kiln-luau"))
+        }
+        _ => false,
+    };
+    ensure!(valid, "Invalid focus or test packages for this project");
+    Ok(())
+}
+
+// The same boundary applies to proposed patches, report references and
+// unstaged files copied for reconciliation. Exclude paths with Git pathspec
+// syntax, hidden directories, project tooling and generated dependencies.
+fn project_source(path: &str) -> bool {
+    const EXCLUDED: &[&str] = &[
+        "node_modules",
+        "vendor",
+        "third_party",
+        "third-party",
+        "dist",
+        "out",
+        "build",
+        "target",
+        "coverage",
+        "generated",
+        "venv",
+        "__pycache__",
+        "obj",
+        "config",
+        "scripts",
+        "tools",
+        "secrets",
+        "credentials",
+    ];
+    const EXTENSIONS: &[&str] = &[
+        "rs", "go", "py", "pyi", "lua", "luau", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts",
+        "tsx", "vue", "svelte", "astro", "css", "scss", "less", "html", "c", "h", "cc", "cpp",
+        "cxx", "hpp", "cs", "fs", "java", "kt", "scala", "rb", "php", "swift", "dart", "ex", "exs",
+        "zig", "hs", "gd",
+    ];
+    let path = path.to_ascii_lowercase();
+    if !path.split('/').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && !EXCLUDED.contains(&part)
+    }) {
+        return false;
+    }
+    let file = path.rsplit('/').next().unwrap_or_default();
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if matches!(
+        file,
+        "build.rs"
+            | "setup.py"
+            | "conftest.py"
+            | "sitecustomize.py"
+            | "usercustomize.py"
+            | "package.swift"
+            | "build.zig"
+            | "gulpfile.js"
+            | "gruntfile.js"
+    ) || stem.split('.').any(|s| {
+        matches!(
+            s,
+            "config" | "conf" | "generated" | "gen" | "min" | "secrets" | "credentials" | "env"
+        )
+    }) {
+        return false;
+    }
+    EXTENSIONS.contains(&ext)
+}
+
+pub(crate) fn allowed(path: &str, policy: &Policy) -> bool {
+    if policy.focus == "project" {
+        return project_source(path);
+    }
+    if path.eq_ignore_ascii_case("crates/kiln-luau/tests/pgo.rs") {
+        return false;
+    }
+    let Some((package, file)) = path.strip_prefix("crates/").and_then(|p| p.split_once('/')) else {
+        return false;
+    };
+    if !policy.packages.iter().any(|p| p == package) {
+        return false;
+    }
+    let Some(stem) = file
+        .strip_prefix("src/")
+        .or_else(|| file.strip_prefix("tests/"))
+        .and_then(|p| p.strip_suffix(".rs"))
+    else {
+        return false;
+    };
+    stem.split('/').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
+// Inspect the immutable tree delta, never a list of files supplied by a worker.
+pub(crate) fn files(dir: &Path, base: &str, tree: &str, policy: &Policy) -> Result<Vec<String>> {
+    check_policy(policy)?;
+    let raw = git(
+        dir,
+        &[
+            "diff",
+            "--raw",
+            "--no-ext-diff",
+            "--no-renames",
+            "-z",
+            base,
+            tree,
+            "--",
+        ],
+    )?;
+    let mut fields = raw.split_terminator('\0');
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some(meta) = fields.next() {
+        let path = fields.next().context("Missing Git path")?;
+        let meta: Vec<_> = meta.split_whitespace().collect();
+        ensure!(
+            matches!(
+                meta.as_slice(),
+                [":000000", "100644", _, _, "A"] | [":100644", "100644", _, _, "M"]
+            ) && allowed(path, policy)
+                && seen.insert(path.to_ascii_lowercase()),
+            "Only new or modified source and test files in scope are allowed. Check {path}."
+        );
+        paths.push(path.to_owned());
+    }
+    Ok(paths)
+}
+
+/// Snapshot untracked tests too, without staging anything in the user's T3 thread.
+pub fn diff(dir: &Path, head: &str, policy: &Policy) -> Result<(String, Vec<String>)> {
+    ensure!(revision(dir)? == head, "Worker changed the base commit");
+    let tmp = tempfile::tempdir()?;
+    let index = tmp.path().join("index");
+    run(dir, Some(&index), &["read-tree", head], "")?;
+    run(dir, Some(&index), &["add", "--all", "--", "."], "")?;
+    let tree = run(dir, Some(&index), &["write-tree"], "")?;
+    let paths = files(dir, head, tree.trim(), policy)?;
+    let patch = git(
+        dir,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            head,
+            tree.trim(),
+            "--",
+        ],
+    )?;
+    Ok((patch, paths))
+}
+
+fn test(dir: &Path, policy: &Policy) -> Result<()> {
+    let mut cmd = command("cargo", dir);
+    cmd.args(["test", "--locked"])
+        .args(
+            policy
+                .packages
+                .iter()
+                .flat_map(|name| ["-p", name.as_str()]),
+        )
+        .env("CARGO_TARGET_DIR", dir.join("target"));
+    run_check(cmd, &format!("{} tests", policy.packages.join(", ")))
+}
+
+fn run_check(mut cmd: Command, label: &str) -> Result<()> {
+    let mut log = tempfile::tempfile()?;
+    let mut child = cmd
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?)
+        .spawn()
+        .with_context(|| format!("starting {label}"))?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            let size = log.metadata()?.len();
+            log.seek(SeekFrom::Start(size.saturating_sub(2000)))?;
+            let mut buf = Vec::new();
+            log.read_to_end(&mut buf)?;
+            bail!("{label} failed: {}", String::from_utf8_lossy(&buf).trim());
+        }
+        if start.elapsed() >= Duration::from_secs(600) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{label} timed out after 10 minutes");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn project_checks(dir: &Path, checks: &[Vec<String>]) -> Result<String> {
+    ensure!(!checks.is_empty(), "No project checks configured");
+    let mut passed = Vec::new();
+    for argv in checks {
+        let (program, args) = argv.split_first().context("Empty project check")?;
+        let label = argv.join(" ");
+        #[cfg(windows)]
+        let program = {
+            let name = program.to_ascii_lowercase();
+            ensure!(
+                !name.ends_with(".cmd") && !name.ends_with(".bat"),
+                "Use a program name instead of a batch script"
+            );
+            // Node package managers commonly install only a .cmd shim.
+            // Keep its arguments literal even when supplied by a custom check.
+            if matches!(name.as_str(), "npm" | "pnpm" | "yarn") {
+                ensure!(
+                    args.iter().all(|arg| arg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_./:@=,+".contains(&b))),
+                    "Unsupported character in package manager arguments"
+                );
+                format!("{name}.cmd")
+            } else {
+                name
+            }
+        };
+        let mut cmd = command(program.as_str(), dir);
+        cmd.args(args)
+            .env("CI", "true")
+            .env("CARGO_TARGET_DIR", dir.join("target"));
+        run_check(cmd, &label)?;
+        passed.push(label);
+    }
+    Ok(format!("Passed: {}", passed.join(", ")))
+}
+
+fn tested_tree(
+    repo: &Path,
+    head: &str,
+    patch: &str,
+    policy: &Policy,
+) -> Result<(String, Vec<String>, String)> {
+    ensure!(!patch.trim().is_empty(), "No fix to verify");
+    let candidate = checkout(repo, head)?;
+    let dir = candidate.path();
+    // Never let the proposed fix select its own checks. Re-discover them
+    // from the committed base each time, including on Apply and recovery.
+    let checks = (policy.focus == "project")
+        .then(|| crate::project::checks(dir))
+        .transpose()?;
+    run(dir, None, &["apply", "--index", "-"], patch)?;
+    let tree = git(dir, &["write-tree"])?.trim().to_owned();
+    let paths = files(dir, head, &tree, policy)?;
+    ensure!(!paths.is_empty(), "No fix to verify");
+    if policy.focus == "differential" {
+        ensure!(
+            paths
+                .iter()
+                .any(|p| p.starts_with("crates/kiln-luau/tests/")),
+            "Add a differential integration test that fails on the original compiler"
+        );
+        let before = checkout(repo, head)?;
+        run(
+            before.path(),
+            None,
+            &[
+                "apply",
+                "--index",
+                "--include=crates/kiln-luau/tests/*",
+                "-",
+            ],
+            patch,
+        )?;
+        match test(before.path(), policy) {
+            Ok(()) => bail!(
+                "The new regression test also passes on the original compiler. Demonstrate the mismatch first."
+            ),
+            Err(e) if e.to_string().contains("test result: FAILED") => {}
+            Err(e) => {
+                return Err(e.context(
+                    "The regression must compile on the original branch and fail at runtime",
+                ));
+            }
+        }
+    }
+    let evidence = if let Some(checks) = checks {
+        project_checks(dir, &checks)?
+    } else {
+        test(dir, policy)?;
+        if policy.focus == "validation" {
+            "kiln-ir tests passed".to_owned()
+        } else {
+            let baseline = checkout(repo, head)?;
+            crate::validation::compare(baseline.path(), dir, policy.focus == "performance")?
+        }
+    };
+    ensure!(
+        revision(dir)? == head && git(dir, &["write-tree"])?.trim() == tree,
+        "Tests changed the candidate"
+    );
+    git(dir, &["diff", "--quiet", "--"]).context("Tests changed tracked files")?;
+    Ok((tree, paths, evidence))
+}
+
+pub fn verify(
+    repo: &Path,
+    head: &str,
+    patch: &str,
+    policy: &Policy,
+) -> Result<(Vec<String>, String)> {
+    let (_, paths, evidence) = tested_tree(repo, head, patch, policy)?;
+    Ok((paths, evidence))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply(
+    repo: &Path,
+    branch: &str,
+    base: &str,
+    patch: &str,
+    source: &str,
+    title: &str,
+    policy: &Policy,
+    resolution: Option<&Resolution>,
+) -> Result<String> {
+    ensure!(
+        !source.trim().is_empty() && !source.contains(['\r', '\n', '\0']),
+        "Expected a single source ID"
+    );
+    let subject = title.lines().next().unwrap_or_default().trim();
+    ensure!(!subject.is_empty(), "Expected a commit subject");
+    ensure!(
+        head(repo, branch)? == base,
+        "Target changed. Refresh the Inbox."
+    );
+    if let Some(res) = resolution {
+        ensure!(
+            resolve::snapshot(repo, policy)? == res.local,
+            "The local changes no longer match the reviewed resolution."
+        );
+    }
+    let (tested, paths, _) = tested_tree(repo, base, patch, policy)?;
+    if let Some(res) = resolution {
+        resolve::verify(repo, base, policy, res)?;
+    }
+
+    // Recreate the verified tree using a private index. Do not read local
+    // modifications into the commit or move any of the user's staged edits.
+    let tmp = tempfile::tempdir()?;
+    let index = tmp.path().join("index");
+    run(repo, Some(&index), &["read-tree", base], "")?;
+    run(repo, Some(&index), &["apply", "--cached", "-"], patch)?;
+    let tree = run(repo, Some(&index), &["write-tree"], "")?;
+    ensure!(
+        tree.trim() == tested,
+        "Target tree differs from the tested change"
+    );
+    let message = format!("{subject}\n\nStoke-Source: {source}\n");
+    let commit = run(repo, None, &["commit-tree", &tested, "-p", base], &message)?;
+    let commit = commit.trim();
+    ensure!(
+        head(repo, branch)? == base,
+        "Target changed during testing. Refresh the Inbox."
+    );
+    if resolution.is_none() && clean(repo, &paths)? {
+        git(
+            repo,
+            &[
+                "merge",
+                "--ff-only",
+                "--no-autostash",
+                "--no-overwrite-ignore",
+                commit,
+            ],
+        )?;
+    } else {
+        ensure!(
+            can_land(repo, &paths, patch, policy, resolution)?,
+            "Patch conflicts with local changes. Recheck the affected files before applying."
+        );
+        let working_patch = resolution.map_or(patch, |res| res.delta.as_str());
+        land_with_edits(repo, branch, base, commit, patch, working_patch)?;
+    }
+    ensure!(
+        head(repo, branch)? == commit,
+        "Check the target branch before retrying."
+    );
+    Ok(commit.to_owned())
+}
+
+pub fn landed(repo: &Path, base: &str, source: &str) -> Result<Option<String>> {
+    ensure!(
+        !source.is_empty()
+            && source
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "invalid source"
+    );
+    let value = git(
+        repo,
+        &[
+            "log",
+            "-1",
+            "--format=%H",
+            "--fixed-strings",
+            &format!("--grep=Stoke-Source: {source}"),
+            base,
+            "--",
+        ],
+    )?;
+    Ok((!value.trim().is_empty()).then(|| value.trim().to_string()))
+}
+
+// Only ordinary unstaged modifications may coexist with a patch. Never
+// overwrite an untracked/ignored file or move staged work into a Stoke commit.
+pub fn compatible(repo: &Path, paths: &[String], patch: &str) -> Result<bool> {
+    let changes = status(repo, paths)?;
+    if changes.is_empty() {
+        return Ok(true);
+    }
+    if !only_unstaged_edits(&changes) {
+        return Ok(false);
+    }
+    Ok(run(repo, None, &["apply", "--check", "-"], patch).is_ok())
+}
+
+fn only_unstaged_edits(changes: &str) -> bool {
+    !changes.is_empty()
+        && changes
+            .split_terminator('\0')
+            .all(|line| line.starts_with(" M "))
+}
+
+pub fn resolvable(repo: &Path, paths: &[String]) -> Result<bool> {
+    Ok(only_unstaged_edits(&status(repo, paths)?))
+}
+
+pub fn can_land(
+    repo: &Path,
+    paths: &[String],
+    patch: &str,
+    policy: &Policy,
+    resolution: Option<&Resolution>,
+) -> Result<bool> {
+    let Some(res) = resolution else {
+        return compatible(repo, paths, patch);
+    };
+    if !resolvable(repo, paths)? || resolve::snapshot(repo, policy)? != res.local {
+        return Ok(false);
+    }
+    // The working delta may reconcile edits only in the files of the reviewed fix.
+    let stats = run(repo, None, &["apply", "--numstat", "-z", "-"], &res.delta)?;
+    if stats.is_empty()
+        || !stats.split_terminator('\0').all(|line| {
+            line.splitn(3, '\t')
+                .nth(2)
+                .is_some_and(|path| paths.iter().any(|p| p == path))
+        })
+    {
+        return Ok(false);
+    }
+    Ok(run(repo, None, &["apply", "--check", "-"], &res.delta).is_ok())
+}
+
+fn land_with_edits(
+    repo: &Path,
+    branch: &str,
+    base: &str,
+    commit: &str,
+    patch: &str,
+    working_patch: &str,
+) -> Result<()> {
+    ensure!(
+        head(repo, branch)? == base,
+        "Target changed before applying."
+    );
+    // Only the original patch enters the index and commit. The delta against
+    // the reviewed local snapshot belongs exclusively in the working tree.
+    run(repo, None, &["apply", "--cached", "-"], patch)?;
+    if let Err(err) = run(repo, None, &["apply", "-"], working_patch) {
+        run(repo, None, &["apply", "--cached", "--reverse", "-"], patch)
+            .context("Working files changed and the index needs review")?;
+        return Err(err.context("Working files changed before applying"));
+    }
+    git(
+        repo,
+        &[
+            "update-ref",
+            "-m",
+            "Stoke: apply verified patch",
+            &format!("refs/heads/{branch}"),
+            commit,
+            base,
+        ],
+    )
+    .context("Branch moved. The patch is staged for review.")?;
+    Ok(())
+}
+
+fn clean(repo: &Path, paths: &[String]) -> Result<bool> {
+    Ok(status(repo, paths)?.is_empty())
+}
+
+fn status(repo: &Path, paths: &[String]) -> Result<String> {
+    let mut args = vec![
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        "--ignored",
+        "--",
+    ];
+    args.extend(paths.iter().map(String::as_str));
+    git(repo, &args)
+}
+
+pub fn archive(repo: &Path, id: &str) -> Result<serde_json::Value> {
+    ensure!(
+        (7..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid id"
+    );
+    let sha = git(
+        repo,
+        &["rev-parse", "--verify", &format!("{id}^{{commit}}")],
+    )?;
+    let show = |args: &str| {
+        git(
+            repo,
+            &[
+                "show",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--format=",
+                args,
+                sha.trim(),
+                "--",
+            ],
+        )
+    };
+    let subject = git(repo, &["show", "-s", "--format=%s", sha.trim(), "--"])?;
+    let diff = show("--patch")?;
+    ensure!(diff.len() <= 1024 * 1024, "oversized patch");
+    Ok(
+        serde_json::json!({"sha":sha.trim(),"subject":subject.trim(),"diff":diff,"stat":show("--stat")?}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const LIB: &str = "crates/kiln-ir/src/lib.rs";
+    const TEST: &str = "crates/kiln-ir/tests/regression.rs";
+
+    fn validation() -> Policy {
+        Policy {
+            focus: "validation".into(),
+            packages: vec!["kiln-ir".into()],
+        }
+    }
+
+    fn repository() -> Result<TempDir> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-b", "main"])?;
+        git(root, &["config", "user.name", "Test"])?;
+        git(root, &["config", "user.email", "test@example.invalid"])?;
+        Ok(dir)
+    }
+
+    fn fixture() -> Result<TempDir> {
+        let dir = repository()?;
+        let root = dir.path();
+        fs::create_dir_all(root.join(LIB).parent().unwrap())?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/kiln-ir\"]\nresolver=\"2\"\n",
+        )?;
+        fs::write(
+            root.join("crates/kiln-ir/Cargo.toml"),
+            "[package]\nname=\"kiln-ir\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )?;
+        fs::write(root.join(LIB), "pub fn answer()->u8 { 0 }\n")?;
+        fs::write(root.join("other"), "base\n")?;
+        ensure!(
+            command("cargo", root)
+                .args(["generate-lockfile", "--offline"])
+                .output()?
+                .status
+                .success(),
+            "failed to generate lockfile"
+        );
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "base"])?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn project_boundary_excludes_tooling_and_private_files() -> Result<()> {
+        let policy = Policy::new("project")?;
+        check_policy(&policy)?;
+        for path in [
+            "src/lib.rs",
+            "main.go",
+            "app/views/index.tsx",
+            "tests/a.test.js",
+            "pkg/tests/test_math.py",
+            "Game/UI.client.luau",
+            "src/Main.cs",
+        ] {
+            assert!(allowed(path, &policy), "{path}");
+        }
+        for path in [
+            "Cargo.toml",
+            "package.json",
+            ".stoke.json",
+            ".git/hooks/test.py",
+            "node_modules/core/index.js",
+            "vendor/parser.go",
+            "build.rs",
+            "private/.env.js",
+            "app/src/../../secret.js",
+            "tool\\cmd.py",
+            "tests/*.py",
+            "dist/file.js",
+            "foo/vitest.config.ts",
+            "Config/Auth.py",
+            "setup.py",
+            "generated/mod.rs",
+        ] {
+            assert!(!allowed(path, &policy), "{path}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_cargo_project_retests_before_apply() -> Result<()> {
+        let target = repository()?;
+        let repo = target.path();
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname='counter'\nversion='0.1.0'\nedition='2024'\n",
+        )?;
+        fs::create_dir(repo.join("src"))?;
+        fs::write(repo.join("src/lib.rs"), "pub fn answer()->u8 { 0 }\n")?;
+        let mut cmd = command("cargo", repo);
+        cmd.args(["generate-lockfile", "--offline"]);
+        run_check(cmd, "generate lockfile")?;
+        git(repo, &["add", "."])?;
+        git(repo, &["commit", "-m", "ordinary crate"])?;
+        let base = head(repo, "main")?;
+        let policy = Policy::new("project")?;
+        let work = checkout(repo, &base)?;
+        let dir = work.path();
+        fs::create_dir(dir.join("tests"))?;
+        fs::write(
+            dir.join("tests/counter.rs"),
+            "#[test] fn answer(){assert_eq!(counter::answer(), 42)}\n",
+        )?;
+        let (broken, _) = diff(dir, &base, &policy)?;
+        assert!(
+            verify(repo, &base, &broken, &policy)
+                .unwrap_err()
+                .to_string()
+                .contains("failed")
+        );
+        fs::write(dir.join("src/lib.rs"), "pub fn answer()->u8 { 42 }\n")?;
+        let (patch, _) = diff(dir, &base, &policy)?;
+        let (_, evidence) = verify(repo, &base, &patch, &policy)?;
+        assert!(evidence.contains("cargo test"), "{evidence}");
+        assert_eq!(head(repo, "main")?, base);
+        let commit = apply(
+            repo, "main", &base, &patch, "task-3", "Answer", &policy, None,
+        )?;
+        assert_eq!(head(repo, "main")?, commit);
+        Ok(())
+    }
+
+    #[test]
+    fn project_scope_is_checked_again_at_verify_and_apply() -> Result<()> {
+        let target = fixture()?;
+        let repo = target.path();
+        let base = head(repo, "main")?;
+        let work = checkout(repo, &base)?;
+        let dir = work.path();
+        let file = "crates/kiln-opt/src/pgo/pass.rs";
+        fs::create_dir_all(dir.join(file).parent().unwrap())?;
+        fs::write(dir.join(file), "pub fn pass() {}")?;
+        let mut policy = Policy {
+            focus: "performance".into(),
+            packages: vec!["kiln-opt".into()],
+        };
+        let (patch, paths) = diff(dir, &base, &policy)?;
+        assert_eq!(paths, [file]);
+        assert!(git(dir, &["diff", "--cached", "--name-only"])?.is_empty());
+        assert!(!allowed(LIB, &policy));
+        assert!(!allowed("crates/kiln-opt/Cargo.toml", &policy));
+        assert!(!allowed("crates/kiln-opt/tests/../build.rs", &policy));
+        assert!(!allowed("crates/kiln-luau/src/lib.rs", &policy));
+        assert!(diff(dir, &base, &validation()).is_err());
+        assert!(
+            verify(repo, &base, &patch, &validation())
+                .unwrap_err()
+                .to_string()
+                .contains(file)
+        );
+        assert!(
+            apply(
+                repo,
+                "main",
+                &base,
+                &patch,
+                "task-2",
+                "Pass",
+                &validation(),
+                None
+            )
+            .unwrap_err()
+            .to_string()
+            .contains(file)
+        );
+        assert_eq!(head(repo, "main")?, base);
+        policy.focus = "validation".into();
+        assert!(check_policy(&policy).is_err());
+        policy.focus = "differential".into();
+        policy.packages.push("kiln-luau".into());
+        check_policy(&policy)?;
+        assert!(allowed("crates/kiln-luau/tests/regression.rs", &policy));
+        policy.packages.push("--workspace".into());
+        assert!(check_policy(&policy).is_err());
+        policy.packages.clear();
+        assert!(check_policy(&policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_out_of_scope_edits_and_deleted_sources() -> Result<()> {
+        let target = fixture()?;
+        let dir = target.path();
+        let base = head(dir, "main")?;
+        assert!(head(dir, "dev").is_err());
+        assert!(diff(dir, &base, &validation())?.0.is_empty());
+        fs::write(dir.join("other"), "oops")?;
+        assert!(diff(dir, &base, &validation()).is_err());
+        fs::write(dir.join("other"), "base\n")?;
+        fs::remove_file(dir.join(LIB))?;
+        assert!(diff(dir, &base, &validation()).is_err());
+        assert!(!allowed("crates/kiln-ir/src/../other.rs", &validation()));
+        assert!(!allowed("crates/kiln-ir/tests/foo.sh", &validation()));
+        Ok(())
+    }
+
+    #[test]
+    fn apply_preserves_separate_edits_in_the_same_file() -> Result<()> {
+        let target = fixture()?;
+        let repo = target.path();
+        let original = "pub fn answer()->u8 { 0 }\n// a\n// b\n// c\n// d\n// e\n";
+        fs::write(repo.join(LIB), original)?;
+        git(repo, &["commit", "-am", "add context"])?;
+        let base = head(repo, "main")?;
+        let work = checkout(repo, &base)?;
+        let fixed = original.replace(" 0 ", " 42 ");
+        fs::write(work.path().join(LIB), &fixed)?;
+        let (patch, paths) = diff(work.path(), &base, &validation())?;
+        fs::write(repo.join(LIB), format!("{original}// pending\n"))?;
+        git(repo, &["add", LIB])?;
+        assert!(!compatible(repo, &paths, &patch)?);
+        git(repo, &["restore", "--staged", LIB])?;
+        assert!(compatible(repo, &paths, &patch)?);
+        let commit = apply(
+            repo,
+            "main",
+            &base,
+            &patch,
+            "separate",
+            "Fix the answer",
+            &validation(),
+            None,
+        )?;
+        assert_eq!(git(repo, &["show", &format!("{commit}:{LIB}")])?, fixed);
+        assert_eq!(git(repo, &["show", &format!(":{LIB}")])?, fixed);
+        assert_eq!(
+            fs::read_to_string(repo.join(LIB))?.replace("\r\n", "\n"),
+            format!("{fixed}// pending\n")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_overlap_keeps_local_work_out_of_the_commit() -> Result<()> {
+        let target = fixture()?;
+        let repo = target.path();
+        let base = head(repo, "main")?;
+        let policy = validation();
+        let original_fix = "pub fn answer()->u8 { 42 }\n";
+        let local = "pub fn answer()->u8 { 0 } // existing work\n";
+        let combined = "pub fn answer()->u8 { 42 } // existing work\n";
+        let work = checkout(repo, &base)?;
+        fs::write(work.path().join(LIB), original_fix)?;
+        let (patch, paths) = diff(work.path(), &base, &policy)?;
+        fs::write(work.path().join(LIB), combined)?;
+        let (combined_patch, _) = diff(work.path(), &base, &policy)?;
+        fs::write(repo.join(LIB), local)?;
+        let res = resolve::prepare(
+            repo,
+            &base,
+            &policy,
+            &resolve::snapshot(repo, &policy)?,
+            &combined_patch,
+            &patch,
+        )?;
+        let ready = || can_land(repo, &paths, &patch, &policy, Some(&res));
+        assert!(!compatible(repo, &paths, &patch)?);
+        assert!(ready()?);
+        fs::write(repo.join(LIB), format!("{local}// changed since review\n"))?;
+        assert!(!ready()?);
+        assert!(
+            apply(
+                repo,
+                "main",
+                &base,
+                &patch,
+                "stale",
+                "Stale",
+                &policy,
+                Some(&res)
+            )
+            .is_err()
+        );
+        assert_eq!(head(repo, "main")?, base);
+        fs::write(repo.join(LIB), local)?;
+        git(repo, &["add", LIB])?;
+        assert!(!ready()?);
+        git(repo, &["restore", "--staged", LIB])?;
+        let commit = apply(
+            repo,
+            "main",
+            &base,
+            &patch,
+            "resolved",
+            "Fix the answer",
+            &policy,
+            Some(&res),
+        )?;
+        assert_eq!(
+            git(repo, &["show", &format!("{commit}:{LIB}")])?,
+            original_fix
+        );
+        assert_eq!(git(repo, &["show", &format!(":{LIB}")])?, original_fix);
+        assert_eq!(
+            fs::read_to_string(repo.join(LIB))?.replace("\r\n", "\n"),
+            combined
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolution_skips_untracked_and_ignored_collisions() -> Result<()> {
+        let target = fixture()?;
+        let repo = target.path();
+        let paths = [LIB.to_string(), TEST.to_string()];
+        assert!(!resolvable(repo, &paths)?);
+        fs::write(repo.join(LIB), "pending")?;
+        assert!(resolvable(repo, &paths)?);
+        fs::create_dir_all(repo.join(TEST).parent().unwrap())?;
+        fs::write(repo.join(TEST), "local test")?;
+        assert!(!resolvable(repo, &paths)?);
+        fs::write(repo.join(".gitignore"), format!("{TEST}\n"))?;
+        assert!(!resolvable(repo, &paths)?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_tested_tree_lands_and_user_edits_survive() -> Result<()> {
+        let target = fixture()?;
+        let repo = target.path();
+        let base = head(repo, "main")?;
+        fs::write(repo.join("other"), "staged\n")?;
+        git(repo, &["add", "other"])?;
+        fs::write(repo.join("other"), "unstaged\n")?;
+        let work = checkout(repo, &base)?;
+        let dir = work.path();
+        assert!(git(dir, &["remote"])?.is_empty());
+        assert_eq!(fs::read_to_string(dir.join("other"))?.trim(), "base");
+        fs::create_dir_all(dir.join(TEST).parent().unwrap())?;
+        fs::write(
+            dir.join(TEST),
+            "#[test] fn regression(){assert_eq!(kiln_ir::answer(),42)}\n",
+        )?;
+        let (broken, _) = diff(dir, &base, &validation())?;
+        assert!(
+            verify(repo, &base, &broken, &validation())
+                .unwrap_err()
+                .to_string()
+                .contains("tests failed")
+        );
+        fs::write(dir.join(LIB), "pub fn answer()->u8 { 42 }\n")?;
+        let (patch, paths) = diff(dir, &base, &validation())?;
+        assert_eq!(paths, [LIB, TEST]);
+        let land = || {
+            apply(
+                repo,
+                "main",
+                &base,
+                &patch,
+                "task-1",
+                "Fix the answer",
+                &validation(),
+                None,
+            )
+        };
+        fs::write(repo.join(LIB), "work in progress\n")?;
+        assert!(land().unwrap_err().to_string().contains("local changes"));
+        assert_eq!(head(repo, "main")?, base);
+        git(repo, &["restore", "--", LIB])?;
+        let commit = land()?;
+        assert_eq!(head(repo, "main")?, commit);
+        assert_eq!(git(repo, &["rev-parse", "HEAD^"])?.trim(), base);
+        assert!(git(repo, &["log", "-1", "--format=%B"])?.contains("Stoke-Source: task-1"));
+        assert_eq!(git(repo, &["show", ":other"])?.trim(), "staged");
+        assert_eq!(fs::read_to_string(repo.join("other"))?.trim(), "unstaged");
+        assert_eq!(git(repo, &["status", "--porcelain"])?.trim(), "MM other");
+        assert!(land().is_err());
+        Ok(())
+    }
+}

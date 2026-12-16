@@ -1,0 +1,2063 @@
+diff --git a/apps/server/stoke.mjs b/apps/server/stoke.mjs
+new file mode 100644
+index 0000000..b88c8ca
+--- /dev/null
++++ b/apps/server/stoke.mjs
+@@ -0,0 +1,126 @@
++// Single-request host client. Use T3's short-lived local CLI session, never an agent's credentials.
++import * as NodeFS from "node:fs";
++import * as NodePath from "node:path";
++import * as NodeStreamConsumers from "node:stream/consumers";
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import {
++  OrchestratorMcpThreadReadResult,
++  OrchestratorMcpThreadWaitResult,
++  RunId,
++  ThreadId,
++} from "@t3tools/contracts";
++import * as NetService from "@t3tools/shared/Net";
++import { Effect, Layer, Option, Schema } from "effect";
++import { GlobalFlag } from "effect/cli";
++import * as FetchHttpClient from "effect/http/FetchHttpClient";
++import { resolveProject, withThreadTools } from "./src/cli/thread.ts";
++
++for (const key of Object.keys(process.env)) {
++  if (/^(T3CODE_|CODEX_|CLAUDE|OPENAI_|ANTHROPIC_|MCP_|GIT_)|_MCP_TOKEN$/i.test(key)) {
++    delete process.env[key];
++  }
++}
++
++const runtime = Layer.mergeAll(
++  NodeServices.layer,
++  NodeCrypto.layer,
++  NetService.layer,
++  FetchHttpClient.layer,
++  Layer.succeed(GlobalFlag.LogLevel, Option.none()),
++);
++
++function requireFields(input, fields) {
++  for (const field of fields) {
++    if (typeof input[field] !== "string" || !input[field].trim()) {
++      throw new Error(`Missing Stoke field: ${field}`);
++    }
++  }
++}
++
++function request(input) {
++  if (input.action === "launch") {
++    requireFields(input, [
++      "repo",
++      "base",
++      "branch",
++      "title",
++      "message",
++      "provider",
++      "model",
++      "requestId",
++    ]);
++    if (!/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(input.base))
++      throw new Error("Expected a full commit ID");
++    if (!input.outputSchema || input.outputSchema.type !== "object")
++      throw new Error("Expected an object output schema");
++    return Effect.fn("stoke.launch")(function* (tools) {
++      const project = yield* resolveProject(tools, input.repo);
++      // CLI resolution accepts a path inside a project or a sibling worktree. Stoke needs this exact root.
++      if (
++        NodePath.relative(
++          NodeFS.realpathSync(project.workspaceRoot),
++          NodeFS.realpathSync(input.repo),
++        ) !== ""
++      ) {
++        return yield* Effect.fail(new Error("Stoke and T3 have different project roots"));
++      }
++      return yield* tools.call(
++        "t3_thread_launch",
++        {
++          projectId: project.id,
++          title: input.title,
++          message: input.message,
++          clientRequestId: input.requestId,
++          outputSchema: input.outputSchema,
++          modelSelection: { instanceId: input.provider, model: input.model },
++          runtimeMode: "auto",
++          workspaceStrategy: {
++            type: "worktree",
++            baseRef: input.base,
++            branch: input.branch,
++            startFromOrigin: false,
++          },
++        },
++        Schema.Struct({ threadId: ThreadId, runId: RunId }),
++      );
++    });
++  }
++  if (input.action !== "wait") throw new Error("Expected launch or wait");
++  requireFields(input, ["threadId", "runId"]);
++  const { threadId, runId } = input;
++  return Effect.fn("stoke.wait")(function* (tools) {
++    const result = yield* tools.call(
++      "t3_thread_wait",
++      { threadId, runId, timeoutMs: input.probe === true ? 1 : 30_000 },
++      OrchestratorMcpThreadWaitResult,
++    );
++    const { thread } = yield* tools.call(
++      "t3_thread_read",
++      { threadId, limit: 1, runLimit: 1 },
++      OrchestratorMcpThreadReadResult,
++    );
++    return {
++      status: result.status,
++      timedOut: result.timedOut,
++      output: result.output ?? null,
++      worktreePath: thread.worktreePath,
++      branch: thread.branch,
++      latestRunId: thread.latestRunId,
++      waitingForInput: thread.activeRunId === runId && thread.pendingRequestCount > 0,
++    };
++  });
++}
++
++try {
++  const response = await Effect.runPromise(
++    withThreadTools(
++      { baseDir: Option.none(), json: true, clientLabel: "Stoke" },
++      request(await NodeStreamConsumers.json(process.stdin)),
++    ).pipe(Effect.provide(runtime)),
++  );
++  process.stdout.write(JSON.stringify(response) + "\n");
++} catch (error) {
++  console.error(error instanceof Error ? error.message : "Stoke thread request failed");
++  process.exitCode = 1;
++}
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 2ed4e08..1d99d2f 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -270,6 +270,7 @@ import {
+ } from "./sidebar/SidebarThreadGroup";
+ import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
+ import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
++import { ProjectExtensionLinks } from "../projectExtensions/ProjectExtensionLinks";
+ import { onNavigationBlocked } from "../lib/navigationBlockers";
+ import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
+ import { SidebarProjectScopeMenu } from "./sidebar/SidebarProjectScopeMenu";
+@@ -1386,7 +1387,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     serverConfigs,
+     connectedEnvironmentIds,
+     optimisticDrop,
+-    threads: listedThreads,
++    // Dispatch seeds lastVisitedAt. Only an actual open, including a local one awaiting sync, reveals Stoke runs.
++    threads: listedThreads.filter(
++      (thread) =>
++        !/^stoke\/run-[0-9a-f]{32}$/.test(thread.branch ?? "") ||
++        threadShellKey(thread) === routeRowThreadKey ||
++        threadSearchSubject(thread, null).opens != null,
++    ),
+     delegatedUnderParent,
+     routeRowThreadKey,
+     departingThreadKey,
+@@ -3550,6 +3557,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+               activeSearchResultIndex={activeSearchResultIndex}
+               onClearSearch={clearThreadSearch}
+             />
++            {!isSearchingThreads && <ProjectExtensionLinks activePath={routeUtilityPathname} />}
+           </SidebarGroup>
+         }
+       >
+diff --git a/apps/web/src/components/sidebar/mainAppLocation.ts b/apps/web/src/components/sidebar/mainAppLocation.ts
+index f5309e6..8456277 100644
+--- a/apps/web/src/components/sidebar/mainAppLocation.ts
++++ b/apps/web/src/components/sidebar/mainAppLocation.ts
+@@ -16,7 +16,9 @@ export function isAppModalPage(pathname: string) {
+ 
+ export function isSidebarUtilityPage(pathname: string) {
+   return (
+-    pathname.startsWith("/projects/") || /^\/(pull-requests|issues|workflows)\/?$/.test(pathname)
++    pathname.startsWith("/projects/") ||
++    pathname.startsWith("/extensions/") ||
++    /^\/(pull-requests|issues|workflows)\/?$/.test(pathname)
+   );
+ }
+ 
+diff --git a/apps/web/src/projectExtensions/ProjectExtensionLinks.tsx b/apps/web/src/projectExtensions/ProjectExtensionLinks.tsx
+new file mode 100644
+index 0000000..e13f314
+--- /dev/null
++++ b/apps/web/src/projectExtensions/ProjectExtensionLinks.tsx
+@@ -0,0 +1,23 @@
++import { useNavigate } from "@tanstack/react-router";
++import { SidebarMenuButton, useSidebarMobile } from "../components/ui/sidebar";
++import { extensions } from "./registry";
++
++export function ProjectExtensionLinks({ activePath }: { activePath: string | null }) {
++  const navigate = useNavigate();
++  const { isMobile, setOpenMobile } = useSidebarMobile();
++  return extensions.map(({ id, label, icon: Icon }) => {
++    return (
++      <SidebarMenuButton
++        key={id}
++        isActive={activePath === "/extensions/" + id}
++        onClick={() => {
++          if (isMobile) setOpenMobile(false);
++          void navigate({ to: "/extensions/$extensionId", params: { extensionId: id } });
++        }}
++      >
++        <Icon />
++        <span className="font-medium">{label}</span>
++      </SidebarMenuButton>
++    );
++  });
++}
+diff --git a/apps/web/src/projectExtensions/registry.ts b/apps/web/src/projectExtensions/registry.ts
+new file mode 100644
+index 0000000..8b00a79
+--- /dev/null
++++ b/apps/web/src/projectExtensions/registry.ts
+@@ -0,0 +1,27 @@
++import { msg } from "gt-react";
++import { m } from "../i18n/messages";
++import { lazy, type ComponentType } from "react";
++import { InboxIcon, type LucideIcon } from "lucide-react";
++
++// Only trusted, compiled modules can add a page. Never load code from a project.
++interface ProjectExtension {
++  readonly id: string;
++  readonly label: string;
++  readonly icon: LucideIcon;
++
++  readonly page: ComponentType;
++}
++
++export const extensions: readonly ProjectExtension[] = [
++  {
++    id: "inbox",
++    get label() {
++      return m(msg("Inbox"));
++    },
++    icon: InboxIcon,
++
++    page: lazy(async () => ({
++      default: (await import("./stoke/StokeInbox")).StokeInbox,
++    })),
++  },
++];
+diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
+new file mode 100644
+index 0000000..52c5048
+--- /dev/null
++++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
+@@ -0,0 +1,1457 @@
++import {
++  buildProjectGroups,
++  groupIconFallbacks,
++} from "@t3tools/client-runtime/state/project-grouping";
++import { scopeThreadRef } from "@t3tools/client-runtime/environment";
++import { ThreadId } from "@t3tools/contracts";
++import { Link } from "@tanstack/react-router";
++import { useProjects, useQuietThreadShell } from "~/state/entities";
++import { buildThreadRouteParams } from "~/threadRoutes";
++import { Menu, MenuTrigger, MenuItem, MenuPopup, MenuSeparator } from "~/components/ui/menu";
++import { useAtomValue } from "@effect/atom-react";
++import { useOpenInPreferredEditor } from "~/editorPreferences";
++import { usePrimaryEnvironmentId } from "~/state/environments";
++import { serverEnvironment } from "~/state/server";
++import { ProjectFavicon, type ProjectFaviconProject } from "../../components/ProjectFavicon";
++import { T, useGT, useMessages } from "gt-react";
++import {
++  CheckIcon,
++  ChevronDownIcon,
++  ChevronRightIcon,
++  CircleAlertIcon,
++  FileDiffIcon,
++  GitCommitHorizontalIcon,
++  InboxIcon,
++  MessagesSquareIcon,
++  PauseIcon,
++  PencilIcon,
++  PlayIcon,
++  SearchIcon,
++} from "lucide-react";
++import { type ReactNode, useEffect, useState } from "react";
++
++import ChatMarkdown from "~/components/ChatMarkdown";
++import { Badge } from "~/components/ui/badge";
++import { Button } from "~/components/ui/button";
++import { Textarea } from "~/components/ui/textarea";
++import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "~/components/ui/collapsible";
++import {
++  Empty,
++  EmptyDescription,
++  EmptyHeader,
++  EmptyMedia,
++  EmptyTitle,
++} from "~/components/ui/empty";
++import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
++import { RefreshIcon } from "~/components/ui/refresh-icon";
++import { Spinner } from "~/components/ui/spinner";
++import { useNowMinute } from "~/hooks/useNowMinute";
++import { cn } from "~/lib/utils";
++import { useEnvironmentQuery } from "~/state/query";
++import { formatRelativeTimeLabel } from "~/timestampFormat";
++
++import {
++  activityAtom,
++  commitIds,
++  historyAtom,
++  projectsUrl,
++  type Feed,
++  issueTitle,
++  outcome,
++  patchAtom,
++  type Issue,
++  type WorkSettings,
++} from "./history";
++
++function diffLines(diff: string) {
++  let offset = 0;
++  return diff.split("\n").map((line) => {
++    const start = offset;
++    offset += line.length + 1;
++    return { line, offset: start };
++  });
++}
++
++function CommitDiff({ sha, port }: { sha: string; port: number }) {
++  const { data, error, failure, refresh } = useEnvironmentQuery(
++    patchAtom(port + ":" + sha),
++    useMessages(),
++  );
++  if (error) {
++    return (
++      <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
++        {failure?.message.includes("413 ") ? (
++          <T>This patch is too large to preview.</T>
++        ) : (
++          <T>This commit is unavailable in the local checkout.</T>
++        )}
++        <Button variant="outline" size="sm" onClick={refresh}>
++          <T>Retry</T>
++        </Button>
++      </div>
++    );
++  }
++  if (!data) return <Spinner />;
++  return <PatchView title={data.subject} stat={data.stat} diff={data.diff} />;
++}
++
++function PatchView({ title, stat, diff }: { title: string; stat?: string; diff: string }) {
++  return (
++    <div className="min-w-0 overflow-hidden rounded-lg border bg-background">
++      <div className="border-b px-4 py-3 text-sm font-medium">{title}</div>
++      <div className="max-h-[50vh] overflow-auto font-mono text-xs leading-5">
++        {stat && <pre className="border-b px-4 py-2 text-muted-foreground">{stat}</pre>}
++        {diff ? (
++          <pre className="w-max min-w-full py-2">
++            {diffLines(diff).map(({ line, offset }) => (
++              <span
++                key={offset}
++                className={cn(
++                  "block min-h-5 px-4",
++                  line.startsWith("+") && "bg-success/10 text-success-foreground",
++                  line.startsWith("-") && "bg-destructive/10 text-destructive-foreground",
++                  line.startsWith("@@") && "bg-info/10 text-info-foreground",
++                )}
++              >
++                {line}
++              </span>
++            ))}
++          </pre>
++        ) : null}
++      </div>
++    </div>
++  );
++}
++
++function Changes({ ids, port }: { ids: string[]; port: number }) {
++  const [choice, setChoice] = useState<string>();
++  const selected = choice && ids.includes(choice) ? choice : ids[0];
++  return (
++    <div className="space-y-3">
++      <div className="flex flex-wrap gap-1">
++        {ids.map((sha) => (
++          <Button
++            key={sha}
++            size="compact"
++            variant={sha === selected ? "secondary" : "ghost-muted"}
++            aria-pressed={sha === selected}
++            title={sha}
++            onClick={() => setChoice(sha)}
++          >
++            <GitCommitHorizontalIcon />
++            <code>{sha.slice(0, 9)}</code>
++          </Button>
++        ))}
++      </div>
++      {selected && <CommitDiff port={port} sha={selected} />}
++    </div>
++  );
++}
++
++function Reports({ issue }: { issue: Issue }) {
++  return (
++    <div className="divide-y">
++      {issue.reports.toReversed().map((report) => (
++        <Collapsible key={report.id}>
++          <CollapsibleTrigger className="group flex w-full min-w-0 items-center gap-2 rounded-sm py-3 text-start text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
++            <ChevronRightIcon
++              aria-hidden
++              className="size-3.5 shrink-0 group-data-panel-open:rotate-90"
++            />
++            <span className="font-medium text-foreground capitalize">{report.skill}</span>
++            <span className="min-w-0 truncate">{report.model}</span>
++            <time dateTime={report.created_at} className="ms-auto shrink-0">
++              {new Date(report.created_at).toLocaleString(undefined, {
++                dateStyle: "short",
++                timeStyle: "short",
++              })}
++            </time>
++          </CollapsibleTrigger>
++          <CollapsiblePanel animate={false}>
++            <div className="space-y-3 pb-4 sm:ps-6">
++              {report.summary ? (
++                <ChatMarkdown cwd={undefined} text={report.summary} parseRawHtml={false} />
++              ) : (
++                <p className="text-sm text-muted-foreground">
++                  <T>No final message was recorded.</T>
++                </p>
++              )}
++              {report.details && (
++                <Collapsible>
++                  <CollapsibleTrigger className="group flex items-center gap-1.5 rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
++                    <ChevronRightIcon
++                      aria-hidden
++                      className="size-3.5 group-data-panel-open:rotate-90"
++                    />
++                    <T>Messages</T>
++                  </CollapsibleTrigger>
++                  <CollapsiblePanel animate={false}>
++                    <div className="mt-3 max-h-96 overflow-y-auto">
++                      <ChatMarkdown cwd={undefined} text={report.details} parseRawHtml={false} />
++                    </div>
++                  </CollapsiblePanel>
++                </Collapsible>
++              )}
++            </div>
++          </CollapsiblePanel>
++        </Collapsible>
++      ))}
++    </div>
++  );
++}
++
++function BlockedCheckout({ issue }: { issue: InboxIssue }) {
++  const { root: checkout, port } = issue.feed;
++  const [state, setState] = useState<"idle" | "sending" | "queued" | "error">("idle");
++  const refresh = issue.refresh;
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Cancel the post-queue refresh timer when the pending merge disappears.
++  useEffect(() => {
++    if (state !== "queued") return;
++    const timer = window.setTimeout(() => {
++      refresh();
++      setState("idle");
++    }, 6000);
++    return () => window.clearTimeout(timer);
++  }, [state, refresh]);
++  async function retry() {
++    if (!issue.retry) return;
++    setState("sending");
++    try {
++      const response = await fetch(
++        `http://127.0.0.1:${port}/api/history/${encodeURIComponent(issue.id)}/retry-merge`,
++        {
++          method: "POST",
++          body: issue.retry,
++          credentials: "omit",
++          redirect: "error",
++          referrerPolicy: "no-referrer",
++          signal: AbortSignal.timeout(10000),
++        },
++      );
++      setState(response.status === 202 ? "queued" : "error");
++    } catch {
++      setState("error");
++    }
++    issue.refresh();
++  }
++
++  const environmentId = usePrimaryEnvironmentId();
++  const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
++  const open = useOpenInPreferredEditor(environmentId, config?.availableEditors ?? []);
++  const [failed, setFailed] = useState(false);
++
++  return (
++    <div className="space-y-2 text-sm">
++      <p>
++        {issue.retry ? (
++          <T>Uncommitted changes blocked the merge. The fix is saved.</T>
++        ) : (
++          <T>This attempt ended before the agent could merge the fix.</T>
++        )}
++      </p>
++      {issue.retry && (
++        <p className="text-muted-foreground">
++          <T>
++            After resolving any overlapping edits, retry here. The agent will check the files again
++            and reuse the saved work.
++          </T>
++        </p>
++      )}
++      <div className="flex flex-wrap items-center gap-3">
++        {issue.retry && (
++          <Button
++            size="compact"
++            onClick={retry}
++            disabled={state === "sending" || state === "queued"}
++          >
++            {state === "queued" ? (
++              <T>Retry queued</T>
++            ) : state === "sending" ? (
++              <T>Sending…</T>
++            ) : (
++              <T>Retry merge</T>
++            )}
++          </Button>
++        )}
++        {state === "error" && (
++          <span role="alert">
++            <T>Could not queue the merge. Refresh to check its status.</T>
++          </span>
++        )}
++        <Button
++          size="compact"
++          variant="outline"
++          onClick={async () => {
++            const result = await open(checkout, { exactPath: true });
++            setFailed(result._tag === "Failure");
++          }}
++        >
++          <T>Open checkout in editor</T>
++        </Button>
++        <code className="select-all text-xs text-muted-foreground">{checkout}</code>
++      </div>
++      {failed && (
++        <p role="alert">
++          <T>Could not open the editor. Open the folder above manually.</T>
++        </p>
++      )}
++    </div>
++  );
++}
++
++type InboxIssue = Issue & {
++  refresh: () => void;
++  project: ProjectFaviconProject & { fallbackProjects: readonly ProjectFaviconProject[] };
++  projectName: string;
++  feed: Feed;
++};
++
++function ApplyFix({
++  issue,
++  transfer,
++}: {
++  issue: InboxIssue;
++  transfer: NonNullable<Issue["transfer"]>;
++}) {
++  const gt = useGT();
++  const [request, setRequest] = useState<"idle" | "sending" | "queued" | "error">("idle");
++  const refresh = issue.refresh;
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Recheck the queue if the first refresh races the worker accepting the patch.
++  useEffect(() => {
++    if (request !== "queued") return;
++    const timer = window.setTimeout(() => {
++      refresh();
++      setRequest("idle");
++    }, 5000);
++    return () => window.clearTimeout(timer);
++  }, [request, refresh]);
++
++  const action = transfer.status === "ready" ? "apply" : "retry-recovery";
++  const token =
++    transfer.status === "ready"
++      ? transfer.token
++      : transfer.status === "blocked"
++        ? transfer.retry
++        : undefined;
++  async function submit() {
++    if (!token || request === "sending" || request === "queued") return;
++    setRequest("sending");
++    try {
++      const response = await fetch(
++        `http://127.0.0.1:${issue.feed.port}/api/history/${encodeURIComponent(issue.id)}/${action}`,
++        {
++          method: "POST",
++          body: token,
++          credentials: "omit",
++          redirect: "error",
++          referrerPolicy: "no-referrer",
++          signal: AbortSignal.timeout(10000),
++        },
++      );
++      setRequest(response.status === 202 ? "queued" : "error");
++    } catch {
++      setRequest("error");
++    }
++    refresh();
++  }
++
++  const busy = request === "sending" || request === "queued";
++  if (!token) return null;
++  return (
++    <>
++      <Button size="compact" onClick={submit} disabled={busy}>
++        {request === "queued" ? (
++          <T>Queued</T>
++        ) : request === "sending" ? (
++          <T>Sending…</T>
++        ) : action === "apply" ? (
++          gt`Apply to ${transfer.target}`
++        ) : (
++          <T>Retry recovery</T>
++        )}
++      </Button>
++      {request === "error" && (
++        <p role="alert" className="basis-full text-sm text-warning-foreground">
++          <T>Could not confirm the request. Refresh the Inbox before trying again.</T>
++        </p>
++      )}
++    </>
++  );
++}
++
++function useLocalThreadRef(id: string | undefined) {
++  const primary = usePrimaryEnvironmentId();
++  return primary && id && /^[a-zA-Z0-9_-]+(?::[a-zA-Z0-9_-]+)*$/.test(id)
++    ? scopeThreadRef(primary, ThreadId.make(id))
++    : null;
++}
++
++function OpenThread({ threadId }: { threadId: string }) {
++  const ref = useLocalThreadRef(threadId);
++  if (!ref) return null;
++  return (
++    <Button
++      size="compact"
++      variant="outline"
++      render={<Link to="/$environmentId/$threadId" params={buildThreadRouteParams(ref)} />}
++    >
++      <MessagesSquareIcon aria-hidden />
++      <T>Open thread</T>
++    </Button>
++  );
++}
++
++function ReportSource({ report }: { report: NonNullable<Issue["report"]> }) {
++  const ref = useLocalThreadRef(report.thread_id);
++  const title = useQuietThreadShell(ref)?.title.trim();
++  const gt = useGT();
++  return (
++    <div className="min-w-0 space-y-1.5 border-s-2 ps-3 text-sm">
++      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
++        <span>
++          <T>Reported</T>
++        </span>
++        {ref && (
++          <Link
++            to="/$environmentId/$threadId"
++            params={buildThreadRouteParams(ref)}
++            className="inline-flex min-w-0 items-center gap-1 font-medium text-foreground hover:underline"
++          >
++            <MessagesSquareIcon aria-hidden className="size-3.5 shrink-0" />
++            <span className="truncate">{title || gt`Open source chat`}</span>
++          </Link>
++        )}
++        <time dateTime={report.created_at}>{new Date(report.created_at).toLocaleDateString()}</time>
++      </div>
++      <p className="max-h-40 overflow-y-auto leading-5 whitespace-pre-wrap wrap-anywhere select-text">
++        {report.evidence}
++      </p>
++      {report.files?.length ? (
++        <ul className="space-y-0.5 font-mono text-xs wrap-anywhere text-muted-foreground select-text">
++          {report.files.map((file) => (
++            <li key={file}>{file}</li>
++          ))}
++        </ul>
++      ) : null}
++    </div>
++  );
++}
++
++function BriefRow({ label, children }: { label: ReactNode; children: ReactNode }) {
++  return (
++    <div className="grid min-w-0 items-baseline gap-x-4 gap-y-0.5 @md:grid-cols-[5rem_minmax(0,1fr)]">
++      <dt className="text-xs text-muted-foreground">{label}</dt>
++      <dd className="min-w-0 wrap-anywhere select-text">{children}</dd>
++    </div>
++  );
++}
++
++function IssueBrief({ issue }: { issue: Issue }) {
++  const { brief, transfer } = issue;
++  const gt = useGT();
++  const clear = outcome(issue) === "clear";
++  const ready = transfer?.status === "ready";
++  const applied = transfer?.status === "applied";
++  return (
++    <dl className="@container space-y-2.5 text-sm leading-5">
++      {brief?.issue && <BriefRow label={<T>Issue</T>}>{brief.issue}</BriefRow>}
++      {brief?.fix ? (
++        <BriefRow label={clear ? <T>Result</T> : <T>Fix</T>}>{brief.fix}</BriefRow>
++      ) : transfer?.files.length ? (
++        <BriefRow label={<T>Files</T>}>
++          {transfer.files.map((file) => file.split("/").at(-1)).join(" · ")}
++        </BriefRow>
++      ) : null}
++      {issue.measurement && <BriefRow label={<T>Measured</T>}>{issue.measurement}</BriefRow>}
++      {(brief?.verification || ready) && (
++        <BriefRow label={<T>Verification</T>}>
++          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
++            {brief?.verification && <span>{brief.verification}</span>}
++            {ready && (
++              <span className="inline-flex items-center gap-3 text-xs">
++                <span className="inline-flex items-center gap-1">
++                  <CheckIcon aria-hidden className="size-3.5 text-success-foreground" />
++                  <T>Tests passed</T>
++                </span>
++                <span className="inline-flex items-center gap-1">
++                  <CheckIcon aria-hidden className="size-3.5 text-success-foreground" />
++                  <T>Reviewed</T>
++                </span>
++              </span>
++            )}
++          </div>
++        </BriefRow>
++      )}
++      {ready && transfer.message?.trim() && (
++        <BriefRow label={<T>Local edits</T>}>{transfer.message}</BriefRow>
++      )}
++      {transfer && (ready || applied) && (
++        <BriefRow label={<T>Target</T>}>
++          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
++            <code className="text-xs">{transfer.branch}</code>
++            <span className="text-xs text-muted-foreground">
++              {applied ? (
++                transfer.commit?.slice(0, 9)
++              ) : (transfer.adapted ?? Boolean(transfer.patch)) ? (
++                <T>Adapted · Local commit only</T>
++              ) : (
++                <T>Local commit only</T>
++              )}
++            </span>
++          </div>
++        </BriefRow>
++      )}
++      {transfer && !ready && !applied && (
++        <BriefRow label={transfer.status === "blocked" ? <T>Next step</T> : <T>Progress</T>}>
++          <span role="status">
++            {transfer.message ||
++              (transfer.status === "blocked"
++                ? gt`Check the agent reports before trying again.`
++                : transfer.status === "testing"
++                  ? gt`Running tests before committing to ${transfer.branch}.`
++                  : gt`Adapting the fix to ${transfer.branch}.`)}
++          </span>
++        </BriefRow>
++      )}
++    </dl>
++  );
++}
++
++function IssueDetails({ issue }: { issue: InboxIssue }) {
++  const gt = useGT();
++  const [view, setView] = useState<"reports" | "diff" | null>(null);
++  const ids = commitIds(issue);
++  return (
++    <div className="min-w-0 space-y-4 px-4 pb-5 sm:ps-11 sm:pe-6">
++      {(issue.brief || issue.transfer || issue.measurement) && <IssueBrief issue={issue} />}
++      {outcome(issue) === "blocked" &&
++      /root checkout has uncommitted changes/i.test(issue.reason) ? (
++        <BlockedCheckout key={issue.retry} issue={issue} />
++      ) : (
++        issue.reason && (
++          <p className="text-sm wrap-anywhere text-warning-foreground">{issue.reason}</p>
++        )
++      )}
++      {issue.report && <ReportSource report={issue.report} />}
++      {issue.waitingForInput && issue.threadId && (
++        <p className="text-sm text-muted-foreground">
++          <T>Choose Open thread to review the request and respond.</T>
++        </p>
++      )}
++      <div className="flex flex-wrap items-center gap-2">
++        {issue.transfer && (
++          <ApplyFix
++            key={issue.transfer.source + issue.transfer.status}
++            issue={issue}
++            transfer={issue.transfer}
++          />
++        )}
++        {issue.threadId && <OpenThread threadId={issue.threadId} />}
++        {ids.length > 0 && (
++          <Button
++            size="compact"
++            variant={view === "diff" ? "secondary" : "outline"}
++            aria-expanded={view === "diff"}
++            onClick={() => setView(view === "diff" ? null : "diff")}
++          >
++            <FileDiffIcon />
++            <T>Diff</T>
++          </Button>
++        )}
++        {issue.reports.length > 0 && (
++          <Button
++            size="compact"
++            variant={view === "reports" ? "secondary" : "outline"}
++            aria-expanded={view === "reports"}
++            onClick={() => setView(view === "reports" ? null : "reports")}
++          >
++            <MessagesSquareIcon />
++            <T>Agent reports</T>
++          </Button>
++        )}
++      </div>
++      {view && (
++        <div className="min-w-0 border-t pt-4 text-sm wrap-anywhere">
++          {view === "diff" ? (
++            issue.transfer?.patch ? (
++              <PatchView
++                title={
++                  issue.transfer.adapted === false
++                    ? gt`Fix for ${issue.transfer.branch}`
++                    : gt`Adapted fix for ${issue.transfer.branch}`
++                }
++                diff={issue.transfer.patch}
++              />
++            ) : (
++              <Changes port={issue.feed.port} ids={ids} />
++            )
++          ) : (
++            <Reports issue={issue} />
++          )}
++        </div>
++      )}
++    </div>
++  );
++}
++
++function IssueStatus({ issue }: { issue: Issue }) {
++  switch (outcome(issue)) {
++    case "ready":
++      return (
++        <Badge variant="success">
++          <T>Ready to apply</T>
++        </Badge>
++      );
++    case "recovering":
++      return (
++        <Badge variant="info">
++          <T>Recovering</T>
++        </Badge>
++      );
++    case "applied":
++      return (
++        <Badge variant="success">
++          <T>Applied</T>
++        </Badge>
++      );
++    case "testing":
++      return (
++        <Badge variant="info">
++          <T>Testing</T>
++        </Badge>
++      );
++    case "apply-blocked":
++      return (
++        <Badge variant="warning">
++          <T>Blocked</T>
++        </Badge>
++      );
++    case "waiting":
++      return (
++        <Badge variant="warning">
++          <T>Waiting for input</T>
++        </Badge>
++      );
++    case "active":
++      return (
++        <Badge variant="info">
++          <T>In progress</T>
++        </Badge>
++      );
++    case "blocked":
++      return (
++        <Badge variant="warning">
++          <T>Merge blocked</T>
++        </Badge>
++      );
++    case "failed":
++      return (
++        <Badge variant="error">
++          <T>Failed</T>
++        </Badge>
++      );
++    case "verified":
++      return (
++        <Badge variant="success">
++          <T>Fix verified</T>
++        </Badge>
++      );
++    case "clear":
++      return (
++        <Badge variant="info">
++          <T>No defect found</T>
++        </Badge>
++      );
++    case "completed":
++      return (
++        <Badge variant="secondary">
++          <T>Completed</T>
++        </Badge>
++      );
++  }
++}
++
++function Issues({ items, attention }: { items: readonly InboxIssue[]; attention: boolean }) {
++  const [selected, setSelected] = useState<string>();
++  const now = Date.parse(`${useNowMinute()}:00.000Z`);
++  const m = useMessages();
++  if (!items.length) return null;
++  return (
++    <section>
++      <h2 className="mb-2 flex items-center gap-2 text-sm font-medium">
++        {attention ? <T>Unfinished</T> : <T>Completed</T>}
++        <Badge variant="secondary">{items.length}</Badge>
++      </h2>
++      <div className="divide-y overflow-hidden rounded-xl border">
++        {items.map((issue) => {
++          const key = issue.feed.port + ":" + issue.id;
++          const open = selected === key;
++
++          const Arrow = open ? ChevronDownIcon : ChevronRightIcon;
++          return (
++            <article key={key} className={cn(open && "bg-muted/30")}>
++              <button
++                type="button"
++                aria-expanded={open}
++                onClick={() => setSelected(open ? undefined : key)}
++                className="group flex w-full min-w-0 cursor-pointer items-center gap-3 px-4 py-4 text-start hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++              >
++                <ProjectFavicon
++                  project={issue.project}
++                  fallbackProjects={issue.project.fallbackProjects}
++                  className="size-4 shrink-0"
++                />
++                <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1.5">
++                  <span className="min-w-0 flex-[1_1_18rem] text-sm leading-5 font-medium wrap-anywhere">
++                    <span className="block text-xs font-normal text-muted-foreground">
++                      {issue.projectName}
++                    </span>
++                    {issue.report?.title ?? issueTitle(issue.title)}
++                  </span>
++                  <span className="flex items-center gap-3">
++                    <IssueStatus issue={issue} />
++                    <time
++                      dateTime={issue.at}
++                      className="min-w-10 text-end text-xs whitespace-nowrap text-muted-foreground"
++                    >
++                      {formatRelativeTimeLabel(issue.at, now, m)}
++                    </time>
++                  </span>
++                </span>
++                <Arrow
++                  aria-hidden
++                  className="size-4 shrink-0 text-muted-foreground group-hover:text-foreground"
++                />
++              </button>
++              {open && <IssueDetails issue={issue} />}
++            </article>
++          );
++        })}
++      </div>
++    </section>
++  );
++}
++
++function clockTime(iso: string) {
++  return new Date(iso).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
++}
++
++type GoalDraft = { original: string; text: string };
++
++function ProjectSettings({
++  settings,
++  port,
++  refresh,
++  refreshing,
++  draft,
++  onDraft,
++}: {
++  settings: WorkSettings;
++  port: number;
++  refresh: () => void;
++  refreshing: boolean;
++  draft: GoalDraft | undefined;
++  onDraft: (value: GoalDraft | undefined) => void;
++}) {
++  const gt = useGT();
++  const [sending, setSending] = useState(false);
++  const [error, setError] = useState<string>();
++  const busy = sending || refreshing;
++  const { goal, project, paused, token } = settings;
++  if (goal === undefined) return null;
++
++  const changed = draft && goal !== draft.original;
++  const length = Array.from(draft?.text ?? "").length;
++  const defaultGoal = gt`Let Stoke choose what to investigate.`;
++  const label = gt`Goal for ${project}`;
++
++  async function update(action: "save" | "pause") {
++    if (busy || goal === undefined) return;
++    if (action === "save" && (!draft || changed || length > 1000)) return;
++    setSending(true);
++    setError(undefined);
++    try {
++      const response = await fetch(`http://127.0.0.1:${port}/api/history/settings`, {
++        method: "POST",
++        credentials: "omit",
++        redirect: "error",
++        referrerPolicy: "no-referrer",
++        signal: AbortSignal.timeout(10000),
++        body: JSON.stringify({
++          token,
++          project,
++          goal: action === "save" ? draft?.text.trim() : goal,
++          paused: action === "pause" ? !paused : paused,
++        }),
++      });
++      if (response.status === 409) {
++        setError(gt`Settings changed elsewhere. Review the latest settings and try again.`);
++      } else if (!response.ok) {
++        setError(gt`Could not save these settings. Try again.`);
++      } else if (action === "save") {
++        onDraft(undefined);
++      }
++    } catch {
++      setError(gt`Could not confirm the change. Check the current settings before retrying.`);
++    } finally {
++      refresh();
++      setSending(false);
++    }
++  }
++
++  function cancel() {
++    onDraft(undefined);
++    setError(undefined);
++  }
++
++  return (
++    <section className="space-y-2 border-b pb-3" aria-label={label}>
++      <div className="flex flex-wrap items-center gap-2">
++        <h3 className="me-auto text-xs font-medium text-muted-foreground">
++          <T>Goal</T>
++        </h3>
++        {!draft && (
++          <Button
++            variant="ghost-muted"
++            size="xs"
++            disabled={sending}
++            onClick={() => {
++              setError(undefined);
++              onDraft({ original: goal, text: goal });
++            }}
++          >
++            <PencilIcon />
++            {goal ? <T>Edit goal</T> : <T>Set goal</T>}
++          </Button>
++        )}
++        <Button variant="outline" size="xs" disabled={busy} onClick={() => update("pause")}>
++          {paused ? <PlayIcon /> : <PauseIcon />}
++          {paused ? <T>Resume</T> : <T>Pause</T>}
++        </Button>
++      </div>
++      {draft ? (
++        <>
++          <Textarea
++            size="sm"
++            autoFocus
++            aria-label={label}
++            aria-invalid={length > 1000}
++            placeholder={defaultGoal}
++            value={draft.text}
++            readOnly={sending}
++            onChange={(event) => onDraft({ ...draft, text: event.currentTarget.value })}
++            onKeyDown={(event) => {
++              if (event.key === "Escape" && !event.nativeEvent.isComposing && !sending) {
++                event.preventDefault();
++                event.stopPropagation();
++                cancel();
++              }
++            }}
++          />
++          {changed && (
++            <div role="alert" className="space-y-1 text-xs">
++              <p className="text-warning-foreground">
++                <T>The saved goal changed while you were editing.</T>
++              </p>
++              <p className="whitespace-pre-wrap wrap-anywhere">{goal || defaultGoal}</p>
++              <Button
++                size="xs"
++                variant="outline"
++                disabled={busy}
++                onClick={() => {
++                  setError(undefined);
++                  onDraft({ original: goal, text: draft.text });
++                }}
++              >
++                <T>Keep my draft</T>
++              </Button>
++            </div>
++          )}
++          <div className="flex flex-wrap items-center gap-2">
++            <span
++              className={cn(
++                "me-auto text-xs",
++                length > 1000 ? "text-warning-foreground" : "text-muted-foreground",
++              )}
++              aria-live="polite"
++            >
++              {length > 1000
++                ? gt`Remove ${length - 1000} characters to save.`
++                : gt`${length} / 1000`}
++            </span>
++            <Button size="xs" variant="ghost-muted" disabled={sending} onClick={cancel}>
++              <T>Cancel</T>
++            </Button>
++            <Button
++              size="xs"
++              disabled={busy || changed || length > 1000 || draft.text.trim() === goal}
++              onClick={() => update("save")}
++            >
++              <T>Save</T>
++            </Button>
++          </div>
++          <p className="text-xs text-muted-foreground">
++            <T>Applies to future scans. Leave blank to restore the default.</T>
++          </p>
++        </>
++      ) : (
++        <p className="text-sm whitespace-pre-wrap wrap-anywhere select-text">
++          {goal || defaultGoal}
++        </p>
++      )}
++      {error && !changed && (
++        <p role="alert" className="text-xs text-warning-foreground">
++          {error}
++        </p>
++      )}
++    </section>
++  );
++}
++
++function AgentActivity({
++  feed,
++  project,
++  name,
++}: {
++  feed: InboxIssue["feed"];
++  project: InboxIssue["project"];
++  name: string;
++}) {
++  const gt = useGT();
++  const [draft, setDraft] = useState<GoalDraft>();
++  const { port } = feed;
++  const { data, refresh, error, isPending } = useEnvironmentQuery(
++    activityAtom(port),
++    useMessages(),
++  );
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Poll the local loop while the Inbox is visible, independent of archived results.
++  useEffect(() => {
++    const update = () => {
++      if (!document.hidden) refresh();
++    };
++    const timer = window.setInterval(update, 10000);
++    document.addEventListener("visibilitychange", update);
++    return () => {
++      window.clearInterval(timer);
++      document.removeEventListener("visibilitychange", update);
++    };
++  }, [refresh]);
++  if (error)
++    return (
++      <div
++        role="status"
++        className="text-xs text-muted-foreground"
++      >{gt`Activity unavailable for ${name}`}</div>
++    );
++  if (!data) return null;
++  const run = data.active[0];
++  const settings = data.settings;
++  const discovery = data.discovery;
++  const paused = settings?.paused || data.state === "paused" || data.state === "draining";
++  const next =
++    discovery && Date.parse(discovery.next) > Date.parse(data.updated)
++      ? clockTime(discovery.next)
++      : null;
++  const label =
++    settings?.paused && run
++      ? gt`Pausing after current task`
++      : data.state === "paused"
++        ? gt`Paused`
++        : data.state === "draining"
++          ? gt`Stopping`
++          : run?.stage === "waiting for input"
++            ? gt`Waiting for input`
++            : run?.stage === "schedule"
++              ? run.title === "Looking for new work"
++                ? gt`Looking for work`
++                : gt`Scheduling`
++              : run?.stage === "review"
++                ? gt`Reviewing`
++                : run?.stage === "merge"
++                  ? gt`Merging`
++                  : run
++                    ? gt`Working`
++                    : data.state === "unknown"
++                      ? gt`Status unknown`
++                      : data.pending
++                        ? gt`Waiting for review`
++                        : data.queued.length
++                          ? gt`Queued`
++                          : gt`Idle`;
++  const scan =
++    paused || data.state === "unknown"
++      ? null
++      : data.cooldown
++        ? gt`Retry at ${clockTime(data.cooldown)}`
++        : next
++          ? gt`Next scan at ${next}`
++          : discovery
++            ? gt`Scan due when idle`
++            : null;
++  const taskTitle =
++    run && run.stage !== "schedule" ? (run.report?.title ?? issueTitle(run.title)) : null;
++  const headline = taskTitle ?? (run ? label : (scan ?? label));
++  return (
++    <details className="group rounded-xl border open:bg-muted/20">
++      <summary className="flex min-w-0 cursor-pointer list-none items-center gap-3 rounded-xl px-4 py-3.5 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
++        <ProjectFavicon
++          project={project}
++          fallbackProjects={project.fallbackProjects}
++          className="size-4 shrink-0"
++        />
++        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1.5">
++          <span className="min-w-0 flex-[1_1_16rem]">
++            <span className="block truncate text-xs text-muted-foreground">{name}</span>
++            <span className="block text-sm leading-5 font-medium wrap-anywhere">{headline}</span>
++          </span>
++          <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
++            {data.queued.length > 0 && <span>{gt`${data.queued.length} queued`}</span>}
++            {headline !== label && (
++              <span className="inline-flex items-center gap-1.5">
++                <span
++                  className={cn(
++                    "size-1.5 rounded-full",
++                    run && !paused ? "bg-success" : "bg-muted-foreground/60",
++                  )}
++                />
++                {label}
++              </span>
++            )}
++          </span>
++        </span>
++        <ChevronRightIcon
++          aria-hidden
++          className="size-4 shrink-0 text-muted-foreground group-open:rotate-90"
++        />
++      </summary>
++      <div className="min-w-0 space-y-3 px-4 pb-4 sm:ps-11 sm:pe-11">
++        {settings &&
++          data.state !== "draining" &&
++          (settings.project.toLowerCase() === feed.repository.toLowerCase() ? (
++            <ProjectSettings
++              settings={settings}
++              port={port}
++              refresh={refresh}
++              refreshing={isPending}
++              draft={draft}
++              onDraft={setDraft}
++            />
++          ) : (
++            <p role="alert" className="text-xs text-warning-foreground">
++              {gt`The worker is connected to ${settings.project}. Settings for ${name} are unavailable.`}
++            </p>
++          ))}
++        <dl className="flex flex-wrap items-start gap-x-7 gap-y-2 text-xs">
++          {run?.model && (
++            <div>
++              <dt className="text-muted-foreground">
++                <T>Model</T>
++              </dt>
++              <dd className="mt-0.5 font-medium wrap-anywhere">{run.model}</dd>
++            </div>
++          )}
++          {scan && scan !== headline && (
++            <div>
++              <dt className="text-muted-foreground">
++                {data.cooldown ? <T>Retry</T> : <T>Next scan</T>}
++              </dt>
++              <dd className="mt-0.5 font-medium">
++                {data.cooldown ? clockTime(data.cooldown) : (next ?? gt`When idle`)}
++              </dd>
++            </div>
++          )}
++          {discovery && (
++            <div>
++              <dt className="text-muted-foreground">
++                <T>Scan interval</T>
++              </dt>
++              <dd className="mt-0.5 font-medium">{gt`${discovery.minutes} min`}</dd>
++            </div>
++          )}
++          {data.pending > 0 && (
++            <div>
++              <dt className="text-muted-foreground">
++                <T>Pending review</T>
++              </dt>
++              <dd className="mt-0.5 font-medium">{data.pending}</dd>
++            </div>
++          )}
++          <div>
++            <dt className="text-muted-foreground">
++              <T>Last checked</T>
++            </dt>
++            <dd className="mt-0.5 font-medium">{clockTime(data.updated)}</dd>
++          </div>
++        </dl>
++        {run?.threadId && <OpenThread threadId={run.threadId} />}
++        {run?.report && <ReportSource report={run.report} />}
++        {data.active.slice(1).map((task) => (
++          <div key={task.id} className="space-y-2 border-t pt-3">
++            <p className="text-sm font-medium wrap-anywhere">
++              {task.report?.title ?? issueTitle(task.title)}
++            </p>
++            {task.model && <p className="text-xs text-muted-foreground">{task.model}</p>}
++            {task.threadId && <OpenThread threadId={task.threadId} />}
++            {task.report && <ReportSource report={task.report} />}
++          </div>
++        ))}
++        {data.queued.length > 0 && (
++          <div className="space-y-2 border-t pt-3">
++            <h3 className="text-xs font-medium text-muted-foreground">
++              <T>Up next</T>
++            </h3>
++            {data.queued.map((task) => (
++              <div key={task.id} className="space-y-2">
++                <p className="text-sm font-medium wrap-anywhere">
++                  {task.report?.title ?? issueTitle(task.title)}
++                </p>
++                {task.report && <ReportSource report={task.report} />}
++              </div>
++            ))}
++          </div>
++        )}
++      </div>
++    </details>
++  );
++}
++
++function normalized(path: string) {
++  return path.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
++}
++
++function EnableProject({
++  token,
++  repository,
++  roots,
++  refresh,
++  refreshing,
++}: {
++  token: string;
++  repository: string;
++  roots: string[];
++  refresh: () => void;
++  refreshing: boolean;
++}) {
++  const gt = useGT();
++  const [goal, setGoal] = useState("");
++  const [choice, setChoice] = useState<string>();
++  const [sending, setSending] = useState(false);
++  const [error, setError] = useState<string>();
++  const root =
++    choice && roots.includes(choice) ? choice : roots.length === 1 ? roots[0] : undefined;
++  const tooLong = Array.from(goal).length > 1000;
++
++  async function enable() {
++    if (!root || sending || refreshing || tooLong) return;
++    setSending(true);
++    setError(undefined);
++    try {
++      const response = await fetch(projectsUrl, {
++        method: "POST",
++        credentials: "omit",
++        redirect: "error",
++        referrerPolicy: "no-referrer",
++        signal: AbortSignal.timeout(30000),
++        body: JSON.stringify({ token, root, repository, goal: goal.trim() }),
++      });
++      if (!response.ok) {
++        const body: unknown = await response.json().catch(() => null);
++        setError(
++          body && typeof body === "object" && "error" in body && typeof body.error === "string"
++            ? body.error
++            : gt`Could not enable Stoke. Check the checkout and try again.`,
++        );
++      }
++    } catch {
++      setError(gt`Could not confirm the change. Check the Inbox before retrying.`);
++    } finally {
++      refresh();
++      setSending(false);
++    }
++  }
++
++  return (
++    <section className="space-y-3 rounded-xl border p-4">
++      <div className="space-y-1">
++        <h2 className="text-sm font-medium wrap-anywhere">{repository}</h2>
++        {roots.length === 1 ? (
++          <p className="text-xs text-muted-foreground wrap-anywhere">{root}</p>
++        ) : (
++          <Menu>
++            <MenuTrigger render={<Button size="xs" variant="outline" disabled={sending} />}>
++              <span className="max-w-52 truncate">{root || <T>Choose checkout</T>}</span>
++              <ChevronDownIcon />
++            </MenuTrigger>
++            <MenuPopup align="start">
++              {roots.map((path) => (
++                <MenuItem key={path} onClick={() => setChoice(path)}>
++                  {path}
++                </MenuItem>
++              ))}
++            </MenuPopup>
++          </Menu>
++        )}
++      </div>
++      <label className="block space-y-2">
++        <span className="text-sm font-medium">
++          <T>Goal</T>
++        </span>
++        <Textarea
++          size="sm"
++          value={goal}
++          readOnly={sending}
++          aria-invalid={tooLong}
++          placeholder={gt`What should Stoke improve? Leave blank to let Stoke choose.`}
++          onChange={(event) => setGoal(event.currentTarget.value)}
++        />
++      </label>
++      {tooLong && (
++        <p role="alert" className="text-xs text-warning-foreground">
++          <T>Use at most 1,000 characters.</T>
++        </p>
++      )}
++      {error && (
++        <p role="alert" className="text-xs text-warning-foreground wrap-anywhere">
++          {error}
++        </p>
++      )}
++      <div className="flex flex-wrap items-center gap-3">
++        <p className="flex-[1_1_17rem] text-xs text-muted-foreground">
++          <T>
++            Only enable repositories you trust. Checks run locally. Background agents use your
++            signed-in accounts and can send code to providers.
++          </T>
++        </p>
++        <Button size="sm" disabled={!root || sending || refreshing || tooLong} onClick={enable}>
++          {sending ? <Spinner /> : <PlayIcon />}
++          <T>Enable Stoke</T>
++        </Button>
++      </div>
++    </section>
++  );
++}
++
++export function StokeInbox() {
++  const primary = usePrimaryEnvironmentId();
++  const checkouts = useProjects().filter(
++    (p) => p.environmentId === primary && !p.isScratch && !p.archivedAt,
++  );
++  const projects = buildProjectGroups({
++    projects: checkouts,
++    preferredEnvironmentId: primary,
++    settings: { sidebarProjectGroupingMode: "repository", sidebarProjectGroupingOverrides: {} },
++  }).map(({ members, representative, key }) => {
++    const candidates = members.map((member) => member.project);
++    const icon =
++      candidates.find((p) => p.projectIcon && p.projectIcon.kind !== "monogram") ??
++      candidates.find((p) => p.faviconPath && !p.projectIcon) ??
++      representative;
++    return { ...icon, key, candidates, fallbackProjects: groupIconFallbacks(candidates, icon) };
++  });
++  const [filter, setFilter] = useState<string>();
++  const selected = projects.find((p) => p.key === filter);
++  const projectName = (p: (typeof projects)[number]) =>
++    p.repositoryIdentity?.displayName ?? p.title;
++  const gt = useGT();
++  const [query, setQuery] = useState("");
++  const { data, refresh, error, isPending } = useEnvironmentQuery(historyAtom, useMessages());
++  const needsFastRefresh = data?.results.some((result) =>
++    result.orders.some(
++      (order) =>
++        order.waitingForInput ||
++        order.transfer?.status === "testing" ||
++        order.transfer?.status === "recovering",
++    ),
++  );
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Refresh the external archive while the inbox is visible.
++  useEffect(() => {
++    const update = () => {
++      if (!document.hidden) refresh();
++    };
++    const timer = window.setInterval(update, needsFastRefresh ? 5000 : 30_000);
++    document.addEventListener("visibilitychange", update);
++    return () => {
++      window.clearInterval(timer);
++      document.removeEventListener("visibilitychange", update);
++    };
++  }, [refresh, needsFastRefresh]);
++  const term = query.trim().toLowerCase();
++  const sources = (data?.results ?? []).flatMap((result) => {
++    const { feed } = result;
++    const project = projects.find((p) =>
++      p.candidates.some((member) => normalized(member.workspaceRoot) === normalized(feed.root)),
++    );
++    if (!project || (selected && selected.key !== project.key)) return [];
++    return [{ feed, project, projectName: projectName(project), result }];
++  });
++  const unavailable = sources.filter((s) => s.result.offline).map((s) => s.projectName);
++  const issues = sources
++    .flatMap(({ feed, project, projectName, result }) =>
++      result.orders.map((order) => ({ ...order, feed, project, projectName, refresh })),
++    )
++    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
++    .filter(
++      (o) =>
++        !term ||
++        [
++          `#${o.id}`,
++          o.projectName,
++          o.report?.title,
++          o.report?.evidence,
++          o.brief?.issue,
++          o.brief?.fix,
++          o.brief?.verification,
++          ...(o.report?.files ?? []),
++          o.title,
++          o.reason,
++          o.transfer?.message,
++          ...o.commits,
++          ...o.reports.map((r) => r.model + " " + r.summary),
++        ]
++          .join(" ")
++          .toLowerCase()
++          .includes(term),
++    );
++  const unfinished = (issue: Issue) =>
++    issue.transfer
++      ? issue.transfer.status !== "applied"
++      : issue.failed || issue.active || issue.waitingForInput;
++  return (
++    <section className="scrollbar-gutter-both min-h-0 min-w-0 flex-1 overflow-y-auto bg-background text-foreground">
++      <div className="mx-auto flex w-full max-w-4xl flex-col gap-7 px-4 pt-5 pb-16 sm:px-8 sm:pt-8">
++        <header className="flex flex-wrap items-center gap-3">
++          <div className="me-auto min-w-0">
++            <h1 className="mt-1 text-2xl font-semibold tracking-tight">
++              <T>Inbox</T>
++            </h1>
++          </div>
++          <Menu>
++            <MenuTrigger render={<Button variant="outline" size="sm" />}>
++              {selected ? (
++                <>
++                  <ProjectFavicon
++                    project={selected}
++                    fallbackProjects={selected.fallbackProjects}
++                    className="size-4"
++                  />
++                  <span className="max-w-40 truncate">{projectName(selected)}</span>
++                </>
++              ) : (
++                <T>All projects</T>
++              )}
++              <ChevronDownIcon />
++            </MenuTrigger>
++            <MenuPopup align="start">
++              <MenuItem onClick={() => setFilter(undefined)}>
++                <T>All projects</T>
++              </MenuItem>
++              <MenuSeparator />
++              {projects.map((p) => (
++                <MenuItem key={p.key} onClick={() => setFilter(p.key)}>
++                  <ProjectFavicon
++                    project={p}
++                    fallbackProjects={p.fallbackProjects}
++                    className="size-4"
++                  />
++                  {projectName(p)}
++                </MenuItem>
++              ))}
++            </MenuPopup>
++          </Menu>
++          <div className="flex min-w-0 items-center gap-2">
++            <div className="w-48 max-w-full">
++              <InputGroup>
++                <InputGroupAddon>
++                  <SearchIcon />
++                </InputGroupAddon>
++                <InputGroupInput
++                  type="search"
++                  placeholder={gt`Search issues`}
++                  aria-label={gt`Search issues`}
++                  value={query}
++                  onValueChange={setQuery}
++                />
++              </InputGroup>
++            </div>
++            <Button
++              size="icon"
++              variant="outline"
++              title={gt`Refresh`}
++              aria-label={gt`Refresh`}
++              disabled={isPending}
++              onClick={refresh}
++            >
++              <RefreshIcon refreshing={isPending} />
++            </Button>
++          </div>
++        </header>
++        {selected && data && !error && !sources.length && (
++          <EnableProject
++            key={selected.key}
++            token={data.token}
++            repository={projectName(selected)}
++            roots={[...new Set(selected.candidates.map((p) => p.workspaceRoot))]}
++            refresh={refresh}
++            refreshing={isPending}
++          />
++        )}
++        {sources.map(({ feed, project, projectName }) => (
++          <AgentActivity key={feed.port} feed={feed} project={project} name={projectName} />
++        ))}
++        {(error || unavailable.length > 0) && (
++          <div role="alert" className="flex items-center gap-3 rounded-lg border p-4 text-sm">
++            <CircleAlertIcon className="size-4 shrink-0 text-warning-foreground" />
++            <span className="me-auto">
++              {unavailable.length ? (
++                gt`Could not refresh ${unavailable.join(", ")}.`
++              ) : (
++                <T>Cannot reach Stoke. Start the local project registry and retry.</T>
++              )}
++            </span>
++            <Button size="sm" variant="outline" onClick={refresh}>
++              <T>Retry</T>
++            </Button>
++          </div>
++        )}
++        {!data && !error && (
++          <div
++            role="status"
++            className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground"
++          >
++            <Spinner />
++            <T>Loading issues…</T>
++          </div>
++        )}
++        {data &&
++          !error &&
++          !issues.length &&
++          !unavailable.length &&
++          (!selected || sources.length > 0) && (
++            <Empty size="compact">
++              <EmptyHeader>
++                <EmptyMedia>
++                  <InboxIcon className="size-6 text-muted-foreground" />
++                </EmptyMedia>
++                <EmptyTitle>{term ? <T>No matching issues</T> : <T>No results yet</T>}</EmptyTitle>
++                {term ? (
++                  <Button size="sm" variant="outline" onClick={() => setQuery("")}>
++                    <T>Clear search</T>
++                  </Button>
++                ) : (
++                  <EmptyDescription>
++                    {sources.length ? (
++                      <T>Results appear here when an agent finishes a task.</T>
++                    ) : (
++                      <T>Choose a project above to set a goal and enable Stoke.</T>
++                    )}
++                  </EmptyDescription>
++                )}
++              </EmptyHeader>
++            </Empty>
++          )}
++        <Issues items={issues.filter(unfinished)} attention />
++        <Issues items={issues.filter((issue) => !unfinished(issue))} attention={false} />
++      </div>
++    </section>
++  );
++}
+diff --git a/apps/web/src/projectExtensions/stoke/history.ts b/apps/web/src/projectExtensions/stoke/history.ts
+new file mode 100644
+index 0000000..72337b8
+--- /dev/null
++++ b/apps/web/src/projectExtensions/stoke/history.ts
+@@ -0,0 +1,200 @@
++import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
++import * as Effect from "effect/Effect";
++import { Atom } from "effect/reactivity";
++import * as Schema from "effect/Schema";
++
++const Report = Schema.Struct({
++  id: Schema.String,
++  model: Schema.String,
++  skill: Schema.String,
++  created_at: Schema.String,
++  summary: Schema.String,
++  details: Schema.String,
++});
++
++const Transfer = Schema.Struct({
++  status: Schema.Literals(["ready", "recovering", "testing", "applied", "blocked"]),
++  source: Schema.String,
++  target: Schema.String,
++  branch: Schema.String,
++  files: Schema.Array(Schema.String),
++  token: Schema.optional(Schema.String),
++  retry: Schema.optional(Schema.String),
++  patch: Schema.optional(Schema.String),
++  adapted: Schema.optional(Schema.Boolean),
++  commit: Schema.optional(Schema.String),
++  message: Schema.optional(Schema.String),
++});
++
++const SubmittedReport = Schema.Struct({
++  id: Schema.String,
++  title: Schema.String,
++  evidence: Schema.String,
++  files: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
++  thread_id: Schema.optional(Schema.String),
++  created_at: Schema.String,
++});
++
++const Order = Schema.Struct({
++  threadId: Schema.optional(Schema.String),
++  measurement: Schema.optional(Schema.String),
++  brief: Schema.optional(
++    Schema.Struct({
++      issue: Schema.String,
++      fix: Schema.String,
++      verification: Schema.String,
++    }),
++  ),
++  report: Schema.optional(SubmittedReport),
++  id: Schema.String,
++  title: Schema.String,
++  at: Schema.String,
++  failed: Schema.Boolean,
++  clear: Schema.optional(Schema.Boolean),
++  retry: Schema.optional(Schema.String),
++  active: Schema.optional(Schema.Boolean),
++  waitingForInput: Schema.optional(Schema.Boolean),
++  transfer: Schema.optional(Transfer),
++  reason: Schema.String,
++  commits: Schema.Array(Schema.String),
++  reports: Schema.Array(Report),
++});
++
++const Patch = Schema.Struct({
++  sha: Schema.String,
++  subject: Schema.String,
++  stat: Schema.String,
++  diff: Schema.String,
++});
++
++export type Issue = typeof Order.Type;
++
++function read<T>(port: number, path: string, schema: Schema.Decoder<T>) {
++  return request(`http://127.0.0.1:${port}/api/history${path}`, schema);
++}
++
++function request<T>(url: string, schema: Schema.Decoder<T>) {
++  return HttpClient.get(url).pipe(
++    Effect.flatMap(HttpClientResponse.filterStatusOk),
++    Effect.flatMap((response) => response.json),
++    Effect.flatMap(Schema.decodeUnknownEffect(schema)),
++    Effect.provide(FetchHttpClient.layer),
++    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
++    Effect.provideService(FetchHttpClient.RequestInit, {
++      credentials: "omit",
++      redirect: "error",
++      referrerPolicy: "no-referrer",
++    }),
++    Effect.timeout("10 seconds"),
++  );
++}
++
++export const projectsUrl = "http://127.0.0.1:3939/api/projects";
++const Feed = Schema.Struct({
++  root: Schema.String,
++  port: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 })),
++  repository: Schema.String,
++});
++export type Feed = typeof Feed.Type;
++const Registry = Schema.Struct({
++  token: Schema.String,
++  projects: Schema.Array(Feed),
++});
++
++export const historyAtom = Atom.make(
++  Effect.gen(function* () {
++    const { projects, token } = yield* request(projectsUrl, Registry);
++    const results = yield* Effect.forEach(
++      projects,
++      (feed) =>
++        read(feed.port, "", Schema.Array(Order)).pipe(
++          Effect.match({
++            onSuccess: (orders) => ({ feed, orders, offline: false }),
++            onFailure: () => ({ feed, orders: [], offline: true }),
++          }),
++        ),
++      { concurrency: 4 },
++    );
++    return { token, results };
++  }),
++);
++export const patchAtom = Atom.family((key: string) => {
++  const [port, sha] = key.split(":");
++  return Atom.make(read(Number(port), `/commit/${encodeURIComponent(sha ?? "")}`, Patch));
++});
++
++export function verifyingReport(issue: Issue) {
++  return issue.reports.find(
++    ({ skill, summary }) =>
++      skill === "review" && /\bfix(?: in [`a-f\d]+)? is correct\b/i.test(summary),
++  );
++}
++
++export function outcome(issue: Issue) {
++  if (issue.transfer)
++    return issue.transfer.status === "blocked" ? "apply-blocked" : issue.transfer.status;
++  if (issue.waitingForInput) return "waiting";
++  if (issue.active) return "active";
++  if (issue.failed) return /merge failed/i.test(issue.reason) ? "blocked" : "failed";
++  if (
++    issue.clear ??
++    /no (defect reproduced|mismatch between)/i.test(issue.reports.at(-1)?.summary ?? "")
++  )
++    return "clear";
++  if (verifyingReport(issue)) return "verified";
++  return "completed";
++}
++
++export function issueTitle(title: string) {
++  const first = title.split(/\.\s+/, 1)[0]?.replace(/\.$/, "") || title;
++  const subject = first.replace(
++    /^(?:independently )?review commit [\da-f]{7,40} (?:in [\w.-]+ )?for /i,
++    "",
++  );
++  return subject ? subject.charAt(0).toUpperCase() + subject.slice(1) : title;
++}
++
++export function commitIds(issue: Issue) {
++  if (issue.transfer) return [issue.transfer.source];
++  // Some older Noodle versions omit commits reported as “committed as” in the retry.
++  const ids = new Set<string>();
++  for (const report of issue.reports.toReversed()) {
++    const matched = /\b(?:commit|committed as)\s+`?([a-f\d]{7,40})\b/i.exec(report.summary);
++    if (matched?.[1]) ids.add(matched[1].toLowerCase());
++  }
++  for (const sha of issue.commits.toReversed()) {
++    if (/^[a-f\d]{7,40}$/i.test(sha)) ids.add(sha.toLowerCase());
++  }
++  return [...ids];
++}
++
++const Task = { id: Schema.String, title: Schema.String, report: Schema.optional(SubmittedReport) };
++const WorkSettings = Schema.Struct({
++  token: Schema.String,
++  project: Schema.String,
++  paused: Schema.Boolean,
++  goal: Schema.optional(Schema.String),
++});
++export type WorkSettings = typeof WorkSettings.Type;
++
++const Activity = Schema.Struct({
++  settings: Schema.optional(WorkSettings),
++  state: Schema.String,
++  updated: Schema.String,
++  pending: Schema.Number,
++  cooldown: Schema.optional(Schema.String),
++  discovery: Schema.optional(Schema.Struct({ minutes: Schema.Number, next: Schema.String })),
++  active: Schema.Array(
++    Schema.Struct({
++      ...Task,
++      threadId: Schema.optional(Schema.String),
++      stage: Schema.String,
++      model: Schema.String,
++    }),
++  ),
++  queued: Schema.Array(Schema.Struct(Task)),
++});
++
++export const activityAtom = Atom.family((port: number) =>
++  Atom.make(read(port, "/activity", Activity)),
++);
+diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
+index adae0ab..aa91932 100644
+--- a/apps/web/src/routeTree.gen.ts
++++ b/apps/web/src/routeTree.gen.ts
+@@ -53,6 +53,7 @@ import { Route as ChatSettingsArchivedRouteImport } from './routes/_chat.setting
+ import { Route as ChatSettingsAppearanceRouteImport } from './routes/_chat.settings.appearance'
+ import { Route as ChatSettingsAccessRouteImport } from './routes/_chat.settings.access'
+ import { Route as ChatSettingsAboutRouteImport } from './routes/_chat.settings.about'
++import { Route as ChatExtensionsExtensionIdRouteImport } from './routes/_chat.extensions.$extensionId'
+ import { Route as ChatDraftDraftIdRouteImport } from './routes/_chat.draft.$draftId'
+ import { Route as ChatEnvironmentIdThreadIdRouteImport } from './routes/_chat.$environmentId.$threadId'
+ import { Route as ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRouteImport } from './routes/_chat.linked.$viaEnvironmentId.$linkedEnvironmentId.$linkedThreadId'
+@@ -281,6 +282,12 @@ const ChatSettingsAboutRoute = ChatSettingsAboutRouteImport.update({
+   path: '/about',
+   getParentRoute: () => ChatSettingsRoute,
+ } as any)
++const ChatExtensionsExtensionIdRoute =
++  ChatExtensionsExtensionIdRouteImport.update({
++    id: '/extensions/$extensionId',
++    path: '/extensions/$extensionId',
++    getParentRoute: () => ChatRoute,
++  } as any)
+ const ChatDraftDraftIdRoute = ChatDraftDraftIdRouteImport.update({
+   id: '/draft/$draftId',
+   path: '/draft/$draftId',
+@@ -318,6 +325,7 @@ export interface FileRoutesByFullPath {
+   '/projects/$projectKey': typeof ProjectsProjectKeyRoute
+   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
+   '/draft/$draftId': typeof ChatDraftDraftIdRoute
++  '/extensions/$extensionId': typeof ChatExtensionsExtensionIdRoute
+   '/settings/about': typeof ChatSettingsAboutRoute
+   '/settings/access': typeof ChatSettingsAccessRoute
+   '/settings/appearance': typeof ChatSettingsAppearanceRoute
+@@ -366,6 +374,7 @@ export interface FileRoutesByTo {
+   '/': typeof ChatIndexRoute
+   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
+   '/draft/$draftId': typeof ChatDraftDraftIdRoute
++  '/extensions/$extensionId': typeof ChatExtensionsExtensionIdRoute
+   '/settings/about': typeof ChatSettingsAboutRoute
+   '/settings/access': typeof ChatSettingsAccessRoute
+   '/settings/appearance': typeof ChatSettingsAppearanceRoute
+@@ -416,6 +425,7 @@ export interface FileRoutesById {
+   '/_chat/': typeof ChatIndexRoute
+   '/_chat/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
+   '/_chat/draft/$draftId': typeof ChatDraftDraftIdRoute
++  '/_chat/extensions/$extensionId': typeof ChatExtensionsExtensionIdRoute
+   '/_chat/settings/about': typeof ChatSettingsAboutRoute
+   '/_chat/settings/access': typeof ChatSettingsAccessRoute
+   '/_chat/settings/appearance': typeof ChatSettingsAppearanceRoute
+@@ -466,6 +476,7 @@ export interface FileRouteTypes {
+     | '/projects/$projectKey'
+     | '/$environmentId/$threadId'
+     | '/draft/$draftId'
++    | '/extensions/$extensionId'
+     | '/settings/about'
+     | '/settings/access'
+     | '/settings/appearance'
+@@ -514,6 +525,7 @@ export interface FileRouteTypes {
+     | '/'
+     | '/$environmentId/$threadId'
+     | '/draft/$draftId'
++    | '/extensions/$extensionId'
+     | '/settings/about'
+     | '/settings/access'
+     | '/settings/appearance'
+@@ -563,6 +575,7 @@ export interface FileRouteTypes {
+     | '/_chat/'
+     | '/_chat/$environmentId/$threadId'
+     | '/_chat/draft/$draftId'
++    | '/_chat/extensions/$extensionId'
+     | '/_chat/settings/about'
+     | '/_chat/settings/access'
+     | '/_chat/settings/appearance'
+@@ -917,6 +930,13 @@ declare module '@tanstack/react-router' {
+       preLoaderRoute: typeof ChatSettingsAboutRouteImport
+       parentRoute: typeof ChatSettingsRoute
+     }
++    '/_chat/extensions/$extensionId': {
++      id: '/_chat/extensions/$extensionId'
++      path: '/extensions/$extensionId'
++      fullPath: '/extensions/$extensionId'
++      preLoaderRoute: typeof ChatExtensionsExtensionIdRouteImport
++      parentRoute: typeof ChatRoute
++    }
+     '/_chat/draft/$draftId': {
+       id: '/_chat/draft/$draftId'
+       path: '/draft/$draftId'
+@@ -1017,6 +1037,7 @@ interface ChatRouteChildren {
+   ChatIndexRoute: typeof ChatIndexRoute
+   ChatEnvironmentIdThreadIdRoute: typeof ChatEnvironmentIdThreadIdRoute
+   ChatDraftDraftIdRoute: typeof ChatDraftDraftIdRoute
++  ChatExtensionsExtensionIdRoute: typeof ChatExtensionsExtensionIdRoute
+   ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute: typeof ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute
+ }
+ 
+@@ -1030,6 +1051,7 @@ const ChatRouteChildren: ChatRouteChildren = {
+   ChatIndexRoute: ChatIndexRoute,
+   ChatEnvironmentIdThreadIdRoute: ChatEnvironmentIdThreadIdRoute,
+   ChatDraftDraftIdRoute: ChatDraftDraftIdRoute,
++  ChatExtensionsExtensionIdRoute: ChatExtensionsExtensionIdRoute,
+   ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute:
+     ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute,
+ }
+diff --git a/apps/web/src/routes/_chat.extensions.$extensionId.tsx b/apps/web/src/routes/_chat.extensions.$extensionId.tsx
+new file mode 100644
+index 0000000..679ea86
+--- /dev/null
++++ b/apps/web/src/routes/_chat.extensions.$extensionId.tsx
+@@ -0,0 +1,41 @@
++import { createFileRoute, Link } from "@tanstack/react-router";
++import { Suspense } from "react";
++import { T } from "gt-react";
++import { SidebarInset } from "../components/ui/sidebar";
++import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
++import { extensions } from "../projectExtensions/registry";
++import { isElectron } from "../env";
++
++export const Route = createFileRoute("/_chat/extensions/$extensionId")({
++  component: ExtensionPage,
++});
++
++function ExtensionPage() {
++  const { extensionId } = Route.useParams();
++  const entry = extensions.find(
++    (e) => e.id === (extensionId === "kiln-inbox" ? "inbox" : extensionId),
++  );
++  const Page = entry?.page;
++  return (
++    <SidebarInset className="h-dvh min-h-0 overflow-hidden">
++      <WorkspacePageHeader electron={isElectron} />
++      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
++        {entry && Page ? (
++          <Suspense
++            fallback={
++              <div className="p-6 text-muted-foreground">
++                <T>Loading…</T>
++              </div>
++            }
++          >
++            <Page />
++          </Suspense>
++        ) : (
++          <Link to="/" className="m-6 block underline">
++            <T>Return to workspace</T>
++          </Link>
++        )}
++      </div>
++    </SidebarInset>
++  );
++}

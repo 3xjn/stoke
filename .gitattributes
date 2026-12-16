@@ -1,0 +1,2 @@
+# Empty context lines in unified diffs must retain their leading space.
+frontend/*.patch text eol=lf whitespace=-blank-at-eol

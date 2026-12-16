@@ -1,0 +1,430 @@
+use super::*;
+use std::io::Read;
+use tiny_http::{Header, Method, Request, Response};
+
+pub fn import(c: &Config, file: &Path) -> Result<()> {
+    ensure!(
+        !c.db().try_exists()?,
+        "refusing to replace an existing queue"
+    );
+    let snapshot: V = serde_json::from_slice(&fs::read(file)?)?;
+    let legacy = Path::new(snapshot["archive"].as_str().context("missing archive")?);
+    let mut db = c.read()?;
+    db.next = serde_json::from_value(snapshot["next"].clone())?;
+    fs::create_dir_all(c.state.join("archive"))?;
+    let candidates = regex::Regex::new(r"(?i)\b[a-f0-9]{7,40}\b")?;
+    for o in snapshot["orders"].as_array().context("missing orders")? {
+        ensure!(
+            o["reports"].is_array()
+                && o["id"].is_string()
+                && o["title"].is_string()
+                && o["active"] != true,
+            "finish active work first"
+        );
+        let mut order = o.clone();
+        let obj = order.as_object_mut().unwrap();
+        obj.remove("retry");
+        let transfer = obj.remove("transfer");
+        let mut item = Item {
+            order,
+            ..Default::default()
+        };
+        if let Some(t) = transfer {
+            item.source = t["source"].as_str().context("source")?.into();
+            item.files = serde_json::from_value(t["files"].clone())?;
+            item.patch = t["patch"].as_str().unwrap_or_default().into();
+            item.adapted = !item.patch.is_empty();
+            if item.patch.is_empty() {
+                item.patch = git::archive(legacy, &item.source)?["diff"]
+                    .as_str()
+                    .context("missing patch")?
+                    .into();
+            }
+            item.evidence = item.order["brief"].to_string();
+            match t["status"].as_str() {
+                Some("applied") => {
+                    item.commit = t["commit"].as_str().context("missing commit")?.into();
+                    item.stage = Stage::Applied;
+                }
+                Some("ready" | "blocked") => {
+                    item.stage = Stage::Checking;
+                }
+                _ => anyhow::bail!("finish active transfers first"),
+            }
+        }
+
+        for id in candidates.find_iter(&json!([o["reports"], o["commits"]]).to_string()) {
+            let file = c
+                .state
+                .join("archive")
+                .join(format!("{}.json", id.as_str()));
+            if !file.exists()
+                && let Ok(patch) = git::archive(legacy, id.as_str())
+            {
+                fs::write(file, serde_json::to_vec(&patch)?)?;
+            }
+        }
+        // An archived fix outside the transfer policy must earn a new review.
+        // The migration may explicitly request a fresh, scoped investigation.
+        if let Some(evidence) = snapshot["reinvestigate"].get(item.id()).and_then(V::as_str) {
+            ensure!(
+                item.stage == Stage::Archived && !evidence.is_empty(),
+                "only untransferred findings may be reopened"
+            );
+            item.evidence = evidence.to_owned();
+            item.stage = Stage::Queued;
+            item.order["failed"] = false.into();
+            item.order["reason"] = "".into();
+        }
+        db.items.push(item);
+    }
+    c.save(&db)?;
+    println!("{}", json!({"imported":db.items.len(),"next":db.next}));
+    Ok(())
+}
+
+pub fn activity(c: &Config, db: &Db) -> V {
+    let active: Vec<_> = db
+        .active
+        .iter()
+        .cloned()
+        .map(|mut a| {
+            if let Some(id) = db
+                .items
+                .iter()
+                .find(|i| a["id"] == i.id())
+                .and_then(|i| i.order.get("threadId"))
+            {
+                a["threadId"] = id.clone();
+            }
+            a
+        })
+        .collect();
+    let queued: Vec<_> = db
+        .items
+        .iter()
+        .rev()
+        .filter(|i| {
+            matches!(i.stage, Stage::Queued | Stage::Checking | Stage::Apply)
+                && i.check_input_at.is_none()
+                && !db.active.as_ref().is_some_and(|a| a["id"] == i.id())
+        })
+        .map(|i| {
+            let mut v = json!({"id":i.id(),"title":i.title()});
+            if let Some(report) = i.order.get("report") {
+                v["report"] = report.clone()
+            }
+            v
+        })
+        .collect();
+    let state = if c.state.join("drain").exists() {
+        "draining"
+    } else if Work::load(c).map_or(true, |w| w.paused) && active.is_empty() {
+        "paused"
+    } else if !active.is_empty() {
+        "running"
+    } else {
+        "idle"
+    };
+    let mut v = json!({"engine":"stoke","version":env!("CARGO_PKG_VERSION"),"state":state,"updated":Utc::now(),"active":active,"queued":queued,
+    "pending":db.items.iter().filter(|i|matches!(i.stage,Stage::Ready|Stage::Blocked)).count(),
+    "discovery":{"minutes":c.minutes,"next":db.next},"scans":db.scans});
+    if !db.discovery_error.is_empty() {
+        v["cooldown"] = json!(db.next);
+        v["error"] = db.discovery_error.clone().into()
+    }
+    v
+}
+
+fn token(secret: &str, i: &Item, action: &str) -> String {
+    digest(
+        &json!([
+            action,
+            i.id(),
+            i.revision,
+            i.focus,
+            i.source,
+            i.base,
+            digest(&i.patch),
+            i.resolution.as_ref().map(|r| [
+                digest(&r.local),
+                digest(&r.combined),
+                digest(&r.delta)
+            ]),
+            secret
+        ])
+        .to_string(),
+    )
+}
+
+fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
+    let mut o = i.order.clone();
+    let active = db.active.as_ref().filter(|a| a["id"] == i.id());
+    o["active"] = json!(
+        active.is_some() || matches!(i.stage, Stage::Queued | Stage::Checking | Stage::Apply)
+    );
+    if i.check_input_at.is_some() {
+        o["waitingForInput"] = json!(true);
+        return o;
+    }
+    if i.stage == Stage::Clear {
+        o["clear"] = json!(true);
+    }
+    if matches!(i.stage, Stage::Archived | Stage::Clear)
+        || (i.stage == Stage::Queued && i.patch.is_empty() && i.attempts == 0)
+    {
+        return o;
+    }
+    let mut t = json!({"source":i.source,"files":i.files,"target":c.name,"branch":c.branch,"adapted":i.adapted});
+    if !i.patch.is_empty() {
+        t["patch"] = i.patch.clone().into();
+    }
+    match i.stage {
+        Stage::Applied => {
+            t["status"] = "applied".into();
+            t["commit"] = i.commit.clone().into();
+        }
+        Stage::Apply => t["status"] = "testing".into(),
+        Stage::Ready if i.base == base && !base.is_empty() => {
+            if i.policy()
+                .and_then(|p| git::can_land(&c.repo, &i.files, &i.patch, &p, i.resolution.as_ref()))
+                .unwrap_or(false)
+            {
+                t["status"] = "ready".into();
+                t["token"] = token(secret, i, "apply").into();
+                if i.resolution.is_some() {
+                    t["message"]="Conflict resolved and tested with local edits. Apply commits only the original fix and preserves the local work as unstaged changes.".into();
+                }
+            } else {
+                t["status"] = "blocked".into();
+                t["message"]="Local changes overlap this patch or affect the index. Stoke will recheck automatically when the files change.".into();
+            }
+        }
+        Stage::Blocked => {
+            t["status"] = "blocked".into();
+            t["message"] = format!(
+                "{} Check Agent reports before retrying.",
+                i.failure.chars().take(240).collect::<String>()
+            )
+            .into();
+            t["retry"] = token(secret, i, "retry-recovery").into();
+        }
+        _ => {
+            t["status"] = "recovering".into();
+            t["message"] = if Work::load(c).map_or(true, |w| w.paused) && active.is_none() {
+                "Paused. Resume Stoke to continue verification.".to_string()
+            } else if base.is_empty() {
+                format!("Waiting for the {} branch.", c.branch)
+            } else {
+                match active.and_then(|a| a["stage"].as_str()) {
+                    Some("testing") => "Testing in an isolated copy.".into(),
+                    Some("review") => "Independent review in progress.".into(),
+                    Some("resolving") => {
+                        "Reconciling the fix with local edits in an isolated copy.".into()
+                    }
+                    Some("repair") => format!("Repair attempt {} of 2.", i.attempts.max(1)),
+                    _ => "Waiting to check the current branch.".into(),
+                }
+            }
+            .into();
+        }
+    }
+    o["transfer"] = t;
+    o
+}
+
+fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -> Result<()> {
+    let mut db = d.lock().unwrap();
+    ensure!(!c.state.join("drain").exists(), "draining");
+    let item = db
+        .items
+        .iter_mut()
+        .find(|i| i.id() == id)
+        .context("unknown task")?;
+    ensure!(
+        raw.len() == 64 && raw == token(secret, item, op),
+        "stale approval"
+    );
+    let old = item.clone();
+    match (op, &item.stage) {
+        ("apply", Stage::Ready) => {
+            ensure!(
+                git::head(&c.repo, &c.branch)? == item.base
+                    && git::can_land(
+                        &c.repo,
+                        &item.files,
+                        &item.patch,
+                        &item.policy()?,
+                        item.resolution.as_ref()
+                    )?,
+                "target changed"
+            );
+            item.stage = Stage::Apply;
+        }
+        ("retry-recovery", Stage::Blocked) => {
+            item.attempts = 0;
+            item.stage =
+                if item.reconciling.is_some() || item.pending.is_some() || item.patch.is_empty() {
+                    Stage::Queued
+                } else {
+                    Stage::Checking
+                };
+        }
+        _ => anyhow::bail!("unavailable"),
+    }
+    item.revision += 1;
+    if let Err(e) = c.save(&db) {
+        *db.items.iter_mut().find(|i| i.id() == id).unwrap() = old;
+        return Err(e);
+    }
+    Ok(())
+}
+pub(crate) fn respond(req: Request, code: u16, data: V) -> Result<()> {
+    let mut response = Response::from_string(data.to_string()).with_status_code(code);
+    for (k, v) in [
+        ("Cache-Control", "no-store"),
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Access-Control-Allow-Origin", "t3code://app"),
+    ] {
+        response.add_header(Header::from_bytes(k, v).unwrap());
+    }
+    req.respond(response)?;
+    Ok(())
+}
+pub fn allowed(req: &Request, port: u16) -> bool {
+    let host = format!("127.0.0.1:{port}");
+    let local = format!("localhost:{port}");
+    req.headers().iter().any(|h| {
+        h.field.equiv("Host") && [host.as_str(), local.as_str()].contains(&h.value.as_str())
+    }) && req
+        .headers()
+        .iter()
+        .all(|h| !h.field.equiv("Origin") || h.value == "t3code://app")
+}
+pub fn handle(mut req: Request, c: &Config, d: &Shared, secret: &str) -> Result<()> {
+    if !allowed(&req, c.port) {
+        return respond(req, 403, V::Null);
+    }
+    let path = req.url().to_owned();
+    let parts: Vec<_> = path.split('/').collect();
+    let (code, body) = match (req.method().clone(), parts.as_slice()) {
+        (Method::Get, ["", "api", "history", "activity"]) => {
+            let mut body = activity(c, &d.lock().unwrap());
+            body["settings"] = Work::load(c)?.public(c, secret);
+            (200, body)
+        }
+        (Method::Post, ["", "api", "history", "settings"]) => {
+            let mut raw = Vec::new();
+            req.as_reader().take(16385).read_to_end(&mut raw)?;
+            if raw.len() <= 16384
+                && let Ok(change) = serde_json::from_slice(&raw)
+                && Work::update(c, Some((change, secret)), None).is_ok()
+            {
+                (200, Work::load(c)?.public(c, secret))
+            } else {
+                (
+                    409,
+                    json!({"error":"Refresh project settings and try again."}),
+                )
+            }
+        }
+        (Method::Get, ["", "api", "history"]) => {
+            let base = git::head(&c.repo, &c.branch).unwrap_or_default();
+            let db = d.lock().unwrap().clone();
+            (
+                200,
+                V::Array(
+                    db.items
+                        .iter()
+                        .map(|i| view(c, &db, i, secret, &base))
+                        .collect(),
+                ),
+            )
+        }
+        (Method::Get, ["", "api", "history", "commit", sha])
+            if (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            match fs::read(c.state.join("archive").join(format!("{sha}.json"))) {
+                Ok(bytes) => (200, serde_json::from_slice(&bytes)?),
+                Err(_) => (404, V::Null),
+            }
+        }
+        (Method::Post, ["", "api", "history", id, op]) => {
+            let mut raw = String::new();
+            if req.body_length() == Some(64)
+                && req.as_reader().take(65).read_to_string(&mut raw).is_ok()
+                && action(c, d, secret, id, op, &raw).is_ok()
+            {
+                (202, json!({"status":"queued"}))
+            } else {
+                (
+                    409,
+                    json!({"error":"Refresh the Inbox and review the current fix."}),
+                )
+            }
+        }
+        _ => (404, V::Null),
+    };
+    respond(req, code, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_approval_is_specific_to_one_action_and_one_version() {
+        let mut i = Item::new("order", "title", "evidence".into());
+        i.patch = "original".into();
+        i.base = "branch tip".into();
+        let approval = token("secret", &i, "apply");
+        assert_ne!(approval, token("secret", &i, "retry-recovery"));
+        assert_ne!(approval, token("new session", &i, "apply"));
+        i.patch = "changed".into();
+        assert_ne!(approval, token("secret", &i, "apply"));
+        i.patch = "original".into();
+        i.base = "new tip".into();
+        assert_ne!(approval, token("secret", &i, "apply"));
+        i.base = "branch tip".into();
+        i.resolution = Some(Resolution::default());
+        let resolved = token("secret", &i, "apply");
+        assert_ne!(approval, resolved);
+        i.resolution.as_mut().unwrap().delta = "edited".into();
+        assert_ne!(resolved, token("secret", &i, "apply"));
+        i.resolution = None;
+        i.revision += 1;
+        assert_ne!(approval, token("secret", &i, "apply"));
+    }
+    #[test]
+    fn retry_does_not_authorize_apply_and_survives_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let c = Config {
+            name: "Kiln".into(),
+            repository: "org/kiln".into(),
+            state: root.path().to_owned(),
+            repo: root.path().join("repo"),
+            branch: "main".into(),
+            port: 3939,
+            minutes: 30,
+            gemini_discovery: false,
+            t3_bridge: PathBuf::new(),
+            available: settings::defaults(),
+        };
+        let mut db = c.read()?;
+        let mut i = Item::new("order", "title", "evidence".into());
+        i.stage = Stage::Blocked;
+        i.failure = "rejected".into();
+        i.attempts = 3;
+        let retry = token("secret", &i, "retry-recovery");
+        let v = view(&c, &db, &i, "secret", "tip");
+        assert!(v["transfer"].get("token").is_none());
+        db.items.push(i);
+        let shared = Arc::new(Mutex::new(db));
+        assert!(action(&c, &shared, "secret", "order", "apply", &retry).is_err());
+        action(&c, &shared, "secret", "order", "retry-recovery", &retry)?;
+        assert!(action(&c, &shared, "secret", "order", "retry-recovery", &retry).is_err());
+        let db = c.read()?;
+        assert_eq!(db.items[0].stage, Stage::Queued);
+        assert_eq!(db.items[0].attempts, 0);
+        Ok(())
+    }
+}
