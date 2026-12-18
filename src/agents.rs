@@ -582,7 +582,7 @@ Input:
 }
 
 fn verdict(reply: &str, card_digest: &str, patch_digest: &str, count: usize) -> Result<String> {
-    let mut lines = reply.trim().lines();
+    let mut lines = reply.lines().map(str::trim).filter(|line| !line.is_empty());
     let first = lines.next().unwrap_or_default();
     let in_scope = first == format!("IN_SCOPE {card_digest}");
     let decision = if in_scope {
@@ -607,13 +607,22 @@ fn verdict(reply: &str, card_digest: &str, patch_digest: &str, count: usize) -> 
         in_scope,
         "Independent review did not confirm this exact card"
     );
+    if decision == "REJECT" {
+        let detail = if reason.is_empty() {
+            reply.lines().skip(2).collect::<Vec<_>>().join(" ")
+        } else {
+            reason.to_owned()
+        };
+        bail!(
+            "Independent review rejected the fix: {:.900}",
+            detail.trim()
+        )
+    }
     ensure!(
         (20..=1000).contains(&reason.chars().count()),
-        "Independent review omitted clear supporting evidence"
+        "Independent review returned invalid evidence ({} characters, expected 20-1000 on one Evidence line)",
+        reason.chars().count()
     );
-    if decision == "REJECT" {
-        bail!("Independent review rejected the fix: {reason}")
-    }
     ensure!(
         decision == format!("APPROVE {patch_digest}"),
         "Independent review did not approve this exact patch"
@@ -740,7 +749,7 @@ For an in-scope patch return these three lines:
 IN_SCOPE {card_digest}
 APPROVE {digest}
 Evidence: Name the requested behavior, where the patch implements it and which specific check proves it.
-For an in-scope defect in the patch replace line two with REJECT and explain the defect in Evidence. Evidence must be 20-1000 characters on one line.{extra}"#
+For an in-scope defect in the patch replace line two with REJECT and explain the defect in Evidence. Use one concise Evidence: line of 100-350 characters. Do not add commentary or bullets.{extra} Keep each Verified line under 300 characters."#
     );
     let baseline = review_baseline(dir, patch, policy)?;
     let prompt = json!({"card":card,"context":context,"patch":patch,"before_patch":baseline,
@@ -1051,6 +1060,26 @@ mod tests {
                 0
             )
             .is_ok()
+        );
+        assert!(
+            verdict(
+                &format!("IN_SCOPE card\n\nAPPROVE abc\n\n{reason}"),
+                "card",
+                "abc",
+                0
+            )
+            .is_ok()
+        );
+        assert!(
+            verdict(
+                "IN_SCOPE card\nREJECT\n\nMissing tests for empty arrays",
+                "card",
+                "abc",
+                0
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("empty arrays")
         );
         for bad in [
             "APPROVE abc",

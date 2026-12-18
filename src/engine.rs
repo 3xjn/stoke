@@ -89,12 +89,15 @@ fn recovery_candidate(c: &Config, db: &Db, i: &Item, base: &str) -> Option<V> {
     }
     let scope = i.order["scopeBlocked"] == true && i.patch.is_empty();
     let review = !i.patch.is_empty()
-        && matches!(
-            i.failure.as_str(),
-            "Independent review omitted clear supporting evidence"
-                | "Could not confirm that a prior fix is unnecessary. Review the findings."
-        );
-    if !scope && !review {
+        && (i
+            .failure
+            .starts_with("Independent review returned invalid evidence (")
+            || matches!(
+                i.failure.as_str(),
+                "Independent review omitted clear supporting evidence"
+                    | "Could not confirm that a prior fix is unnecessary. Review the findings."
+            ));
+    if i.order["adoptedCommits"].is_array() || (!scope && !review) {
         return None;
     }
     let mut can_prepare = scope && c.available.iter().any(|k| k == "feature");
@@ -508,7 +511,10 @@ fn advance(c: &Config, d: &Shared, mut item: Item, base: &str) -> Result<()> {
         let msg = item.failure.clone();
         item.report("check", "Stoke", &msg);
         // Never retry a landing automatically. Recheck and request a new click.
-        if err.is::<agents::CoverageGap>() && !applying && item.reconciling.is_none() {
+        if item.order["adoptedCommits"].is_array() && !applying {
+            // A failed adoption retains the exact selection for recheck or amendment.
+            item.stage = Stage::Blocked;
+        } else if err.is::<agents::CoverageGap>() && !applying && item.reconciling.is_none() {
             let eligible = matches!(item.focus.as_str(), "performance" | "auto");
             item.block_scope(&msg);
             item.order["needsBenchmark"] = eligible.into();
@@ -528,9 +534,6 @@ fn advance(c: &Config, d: &Shared, mut item: Item, base: &str) -> Result<()> {
             && item.reconciling.is_none()
         {
             item.archive_experiment();
-        } else if item.order["adoptedCommits"].is_array() {
-            // Never replace an explicitly selected patch with newly generated code.
-            item.stage = Stage::Blocked;
         } else if item.stage != Stage::Blocked {
             item.attempts += 1;
             item.stage = if item.attempts >= 3 {
