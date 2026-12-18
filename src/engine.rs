@@ -275,6 +275,12 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
             patch.len() <= 480 * 1024,
             "Patch too large for complete review"
         );
+        if item.order["report"]["benchmarkOnly"] == true {
+            ensure!(
+                files.len() == 1 && git::is_generator(&files[0]),
+                "This prerequisite may only add one independent benchmark generator."
+            );
+        }
         item.adapted |= retry;
         item.patch = patch;
         item.files = files;
@@ -351,7 +357,11 @@ fn advance(c: &Config, d: &Shared, mut item: Item, base: &str) -> Result<()> {
         let msg = item.failure.clone();
         item.report("check", "Stoke", &msg);
         // Never retry a landing automatically. Recheck and request a new click.
-        if err.is::<agents::ScopeBlock>() {
+        if err.is::<agents::CoverageGap>() && !applying && item.reconciling.is_none() {
+            let eligible = matches!(item.focus.as_str(), "performance" | "auto");
+            item.block_scope(&msg);
+            item.order["needsBenchmark"] = eligible.into();
+        } else if err.is::<agents::ScopeBlock>() {
             item.block_scope(&msg);
         } else if applying {
             if let Some(commit) = git::landed(&c.repo, base, &item.source)? {

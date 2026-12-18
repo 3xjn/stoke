@@ -318,6 +318,15 @@ pub(crate) fn files(dir: &Path, base: &str, tree: &str, policy: &Policy) -> Resu
     while let Some(meta) = fields.next() {
         let path = fields.next().context("Missing Git path")?;
         let meta: Vec<_> = meta.split_whitespace().collect();
+        if policy.focus == "performance"
+            && matches!(meta.as_slice(), [":000000", "100644", _, _, "A"])
+            && is_generator(path)
+        {
+            return Err(crate::agents::CoverageGap(format!(
+                "The proposed benchmark {path} must be verified separately from the optimization."
+            ))
+            .into());
+        }
         ensure!(
             matches!(
                 meta.as_slice(),
@@ -1109,6 +1118,19 @@ mod tests {
         assert!(check_policy(&policy).is_err());
         policy.packages.clear();
         assert!(check_policy(&policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn adding_a_generator_to_a_speedup_requests_separate_coverage() -> Result<()> {
+        let target = fixture()?;
+        let dir = target.path();
+        let base = head(dir, "main")?;
+        let path = dir.join("crates/kiln-luau/tests/stoke_bench_loop.rs");
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, "test")?;
+        let err = diff(dir, &base, &Policy::new("performance")?).unwrap_err();
+        assert!(err.is::<crate::agents::CoverageGap>());
         Ok(())
     }
 

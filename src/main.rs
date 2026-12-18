@@ -251,6 +251,7 @@ impl Item {
     // A retry must begin from the task itself, never from a rejected substitute.
     fn restart_scope(&mut self) {
         self.order.as_object_mut().unwrap().remove("scopeBlocked");
+        self.order.as_object_mut().unwrap().remove("needsBenchmark");
         self.failure.clear();
         self.project_goal = None;
         self.acceptance.clear();

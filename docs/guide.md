@@ -88,7 +88,9 @@ To enable feature work for a trusted project, stop Stoke, add `"feature"` to its
 
 Before coding, Stoke derives up to six acceptance criteria from the card and the files actually available. Expand **Acceptance criteria** in Inbox to inspect them. Each proposed change needs new tests, a result for each criterion, passing project checks and a separate review against the original request. Existing tests, benchmark generators and build configuration stay protected. Feature work uses an additional planning call.
 
-When a blocked card needs a separate tool or benchmark first, pass `--unblocks CARD_ID` to `stoke backlog add` for the prerequisite. Once that work is applied or merged, Stoke requeues the original blocked revision once. Opening a PR, closing a card or marking it clear does not resume the dependent task.
+With both `performance` and `feature` enabled, Stoke can queue a separate benchmark when an optimization lacks a local workload. Look for **Benchmark** in the backlog. That card may add one generator only. Stoke checks its output independently and reviews it before the original optimization can run again. Each task gets one automatic benchmark attempt. Missing external inputs and inconclusive measurements stay in Review.
+
+To link a prerequisite yourself, pass `--unblocks CARD_ID` to `stoke backlog add` for the prerequisite. Once that work is applied or merged, Stoke requeues the original blocked revision once. Opening a PR, closing a card or marking it clear does not resume the dependent task.
 
 ## Controls
 

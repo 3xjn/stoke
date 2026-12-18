@@ -160,6 +160,86 @@ fn enqueue(cfg: &Config, input: Input, from_ui: bool, unblocks: Option<String>) 
     Ok(json!({"project":cfg.repository,"id":id,"title":title,"duplicate":duplicate}))
 }
 
+// Run after collecting user reports so an explicitly linked prerequisite wins.
+fn schedule_benchmarks(c: &Config, db: &mut Db) -> bool {
+    if !["performance", "feature"]
+        .iter()
+        .all(|k| c.available.iter().any(|a| a == k))
+    {
+        return false;
+    }
+    let mut additions = vec![];
+    for (idx, parent) in db.items.iter().enumerate() {
+        if parent.stage != Stage::Blocked
+            || !parent.patch.is_empty()
+            || parent.pending.is_some()
+            || parent.publication.is_some()
+            || parent.reconciling.is_some()
+            || !parent.order["report"]["unblocks"].is_null()
+        {
+            continue;
+        }
+        // Older workers rejected combined patches before reporting a typed gap.
+        let legacy = parent.focus == "performance"
+            && parent
+                .failure
+                .strip_prefix(
+                    "Only new or modified source and test files in scope are allowed. Check ",
+                )
+                .and_then(|s| s.strip_suffix('.'))
+                .is_some_and(git::is_generator);
+        if !legacy
+            && !(parent.order["needsBenchmark"] == true && parent.order["scopeBlocked"] == true)
+        {
+            continue;
+        }
+        // One automatic attempt per original card, even if a later agent
+        // describes the same gap differently after the benchmark lands.
+        let id = format!("scan-bench-{}", &digest(parent.id())[..16]);
+        let link = json!({"id":parent.id(),"revision":parent.revision});
+        if db
+            .items
+            .iter()
+            .any(|i| i.id() == id || i.order["report"]["unblocks"] == link)
+        {
+            continue;
+        }
+        let title: String = format!("Benchmark: {}", parent.title())
+            .chars()
+            .take(180)
+            .collect();
+        let evidence = format!(
+            "Add one independent stoke_bench generator for the scenario below. Inspect existing workloads first and avoid duplicating them. Assert that the generated IR or emitted code actually exercises the missing path, and verify outputs independently. Do not implement the optimization, change existing tests or invent unavailable application data. Block if the scenario cannot be reproduced locally.\nCoverage gap: {}\nOriginal task (context only): {}\n{}",
+            parent.failure,
+            parent.title(),
+            parent.evidence
+        );
+        let mut child = Item::new(&id, &title, evidence);
+        child.focus = "feature".into();
+        child.publish_to = c.auto_pr.clone();
+        child.order["report"] = json!({"id":id,"focus":"feature","title":title,
+            "evidence":child.evidence,"files":[],"created_at":child.order["at"],
+            "unblocks":link,"benchmarkOnly":true});
+        additions.push((idx, child));
+    }
+    let changed = !additions.is_empty();
+    for (idx, child) in additions {
+        let parent = &mut db.items[idx];
+        let reason = parent.failure.clone();
+        parent.block_scope(&format!("Waiting for an independent benchmark. {reason}"));
+        parent.report(
+            "prerequisite",
+            "Stoke",
+            &format!(
+                "Queued {}. This task resumes after it lands.",
+                child.title()
+            ),
+        );
+        db.items.push(child);
+    }
+    changed
+}
+
 // Each dependency is bound to one blocked revision. A failed or subsequently
 // edited card cannot be woken by an old prerequisite a second time.
 fn resume_unblocked(db: &mut Db) -> bool {
@@ -227,18 +307,86 @@ pub fn collect(cfg: &Config, db: &mut Db) -> Result<bool> {
         item.order["report"] = r;
         additions.push(item);
     }
-    if additions.is_empty() {
-        return Ok(resume_unblocked(db));
-    }
+    let mut changed = !additions.is_empty();
     additions.sort_by(|a, b| b.order["at"].as_str().cmp(&a.order["at"].as_str()));
     db.items.splice(0..0, additions);
-    resume_unblocked(db);
-    Ok(true)
+    changed |= resume_unblocked(db);
+    changed |= schedule_benchmarks(cfg, db);
+    Ok(changed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchmark_dependency_is_bounded_and_survives_restart() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cfg: Config = serde_json::from_value(json!({
+            "name":"test","repository":"demo","repo":tmp.path(),"branch":"main",
+            "state":tmp.path(),"minutes":30,"port":4021,"available":["performance"],
+            "auto_pr":"example/app"
+        }))?;
+        fs::create_dir(tmp.path().join("reports"))?;
+        let mut db = cfg.read()?;
+        let mut parent = Item::new("scan-1", "Speed up branches", "hot loop".into());
+        parent.block_scope("Missing compound condition");
+        parent.revision = 3;
+        parent.order["needsBenchmark"] = true.into();
+        db.items.push(parent);
+        assert!(!collect(&cfg, &mut db)?);
+        cfg.available.push("feature".into());
+        assert!(collect(&cfg, &mut db)?);
+        cfg.save(&db)?;
+        let mut db = cfg.read()?;
+        assert!(!collect(&cfg, &mut db)?);
+        assert_eq!(db.items.len(), 2);
+        assert_eq!(db.items[1].publish_to, cfg.auto_pr);
+        assert_eq!(db.items[1].focus, "feature");
+        assert!(db.items[1].evidence.contains("hot loop"));
+        db.items[1].block_scope("missing input");
+        db.items[1].order["needsBenchmark"] = true.into();
+        assert!(!collect(&cfg, &mut db)?);
+        db.items[1].stage = Stage::Applied;
+        db.items[1].commit = "merged".into();
+        assert!(collect(&cfg, &mut db)?);
+        assert_eq!(db.items[0].stage, Stage::Queued);
+        assert!(db.items[0].order["needsBenchmark"].is_null());
+        db.items[0].block_scope("same issue");
+        db.items[0].order["needsBenchmark"] = true.into();
+        assert!(!collect(&cfg, &mut db)?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_migrate_known_generator_rejections_without_a_link() -> Result<()> {
+        let cfg: Config = serde_json::from_value(json!({
+            "name":"test","repository":"demo","repo":".","branch":"main",
+            "state":".","minutes":30,"port":4021,"available":["performance","feature"]
+        }))?;
+        let mut db = Db::default();
+        for (id, file) in [
+            ("one", "stoke_bench_loop"),
+            ("two", "pgo"),
+            ("three", "stoke_bench_other"),
+        ] {
+            let mut item = Item::new(id, "Optimize loop", String::new());
+            item.focus = "performance".into();
+            item.stage = Stage::Blocked;
+            item.failure = format!(
+                "Only new or modified source and test files in scope are allowed. Check crates/kiln-luau/tests/{file}.rs."
+            );
+            db.items.push(item);
+        }
+        let mut manual = Item::new("manual", "Existing prerequisite", String::new());
+        manual.order["report"] = json!({"unblocks":{"id":"three","revision":0}});
+        db.items.push(manual);
+        assert!(schedule_benchmarks(&cfg, &mut db));
+        assert_eq!(db.items.len(), 5);
+        assert_eq!(db.items[4].order["report"]["unblocks"]["id"], "one");
+        assert!(!schedule_benchmarks(&cfg, &mut db));
+        Ok(())
+    }
 
     #[test]
     fn prerequisite_must_land_and_can_only_resume_the_original_block_once() {
