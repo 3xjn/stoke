@@ -61,15 +61,119 @@ pub fn scout(c: &Config, d: &Shared) -> Result<()> {
         return Ok(());
     }
     let base = target(c)?;
-    discover_with(c, d, |prior, goal, google| {
+    discover_with(c, d, &base, |prior, goal, google| {
         let dir = git::checkout(&c.repo, &base)?;
         agents::discover(dir.path(), prior, google, goal, &c.available)
     })
 }
 
+// Send only blocked investigations to discovery. Approvals, failed publications,
+// user rejections and work already waiting on a prerequisite stay independent.
+fn recovery_candidate(c: &Config, db: &Db, i: &Item, base: &str) -> Option<V> {
+    if i.stage != Stage::Blocked
+        || i.pending.is_some()
+        || i.publication.is_some()
+        || i.reconciling.is_some()
+        || i.resolution.is_some()
+        || i.order["pullRequest"].is_object()
+        || !i.order["report"]["unblocks"].is_null()
+        || i.order["reports"]
+            .as_array()?
+            .last()
+            .is_some_and(|r| r["skill"] == "scope")
+        || i.publish_to != c.auto_pr
+        || i.order["recoveryBase"] == base
+        || i.order["recoveryCount"].as_u64().unwrap_or(0) >= 2
+    {
+        return None;
+    }
+    let scope = i.order["scopeBlocked"] == true && i.patch.is_empty();
+    let review = !i.patch.is_empty()
+        && matches!(
+            i.failure.as_str(),
+            "Independent review omitted clear supporting evidence"
+                | "Could not confirm that a prior fix is unnecessary. Review the findings."
+        );
+    if !scope && !review {
+        return None;
+    }
+    let mut can_prepare = scope && c.available.iter().any(|k| k == "feature");
+    for child in &db.items {
+        let link = &child.order["report"]["unblocks"];
+        if link["id"] == i.id() {
+            can_prepare = false;
+            if link["revision"] == i.revision {
+                return None;
+            }
+        }
+    }
+    let key = digest(&format!("{}:{}:{base}", i.id(), i.revision));
+    Some(json!({"recovery_key":&key[..24],"title":i.title(),
+        "evidence":i.evidence.chars().take(1500).collect::<String>(),
+        "blocker":i.failure,"can_prepare":can_prepare}))
+}
+
+fn recover(c: &Config, db: &mut Db, base: &str, offered: &[V], task: &V) {
+    let key = &task["recovery_key"];
+    if !offered.iter().any(|v| &v["recovery_key"] == key) {
+        return;
+    }
+    let Some((idx, current)) = db.items.iter().enumerate().find_map(|(idx, i)| {
+        let candidate = recovery_candidate(c, db, i, base)?;
+        (&candidate["recovery_key"] == key).then_some((idx, candidate))
+    }) else {
+        return;
+    };
+    let evidence = task["evidence"].as_str().unwrap_or_default();
+    if task["action"] == "retry" {
+        let i = &mut db.items[idx];
+        if i.patch.is_empty() {
+            i.restart_scope();
+            i.stage = Stage::Queued;
+        } else {
+            i.stage = Stage::Checking;
+        }
+        i.attempts = 0;
+        i.revision += 1;
+        i.order["at"] = json!(Utc::now());
+        i.order["recoveryBase"] = base.into();
+        i.order["recoveryCount"] = (i.order["recoveryCount"].as_u64().unwrap_or(0) + 1).into();
+        i.report("recheck", "Stoke", evidence);
+        i.failure =
+            format!("Recheck against the current branch. Investigator evidence: {evidence}");
+    } else if task["action"] == "prepare"
+        && current["can_prepare"] == true
+        && task["check"] == "feature"
+    {
+        let title = task["title"].as_str().unwrap_or_default();
+        if db
+            .items
+            .iter()
+            .any(|i| i.title().eq_ignore_ascii_case(title) || i.evidence == evidence)
+        {
+            return;
+        }
+        let parent = &mut db.items[idx];
+        let id = format!("scan-{}", nonce());
+        let mut child = Item::new(&id, title, evidence.into());
+        child.focus = "feature".into();
+        child.publish_to = c.auto_pr.clone();
+        child.order["report"] = json!({"id":id,"focus":"feature","title":title,
+            "evidence":evidence,"files":[],"created_at":child.order["at"],
+            "unblocks":{"id":parent.id(),"revision":parent.revision}});
+        parent.report(
+            "prerequisite",
+            "Stoke",
+            &format!("Queued {title}. This task resumes after it lands."),
+        );
+        db.items.insert(0, child);
+    }
+}
+
 fn discover_with(
     c: &Config,
     d: &Shared,
+    base: &str,
     scan: impl Fn(&str, &str, bool) -> Result<Option<V>>,
 ) -> Result<()> {
     let activity = |model: &str| {
@@ -77,7 +181,26 @@ fn discover_with(
             "id":"schedule","title":"Looking for new work","stage":"schedule","model":model
         })
     };
-    let (prior, goal) = {
+    // A blocker may name a tool present only in the owner's unpublished branch.
+    // Avoid commissioning a second copy. Never send local-only paths to discovery.
+    let unpublished = if c.auto_merge {
+        git::git(
+            &c.repo,
+            &[
+                "diff",
+                "--name-only",
+                "-z",
+                "--diff-filter=A",
+                "--no-renames",
+                base,
+                "HEAD",
+                "--",
+            ],
+        )?
+    } else {
+        String::new()
+    };
+    let (prior, goal, offered) = {
         let mut db = d.lock().unwrap();
         let work = Work::load(c)?;
         if work.paused
@@ -97,14 +220,34 @@ fn discover_with(
         } else {
             agents::SONNET
         }));
-        let prior = db
+        let mut prior = db
             .items
             .iter()
             .take(100)
             .map(|i| format!("{} {}", i.title(), i.order["brief"]["issue"]))
             .collect::<Vec<_>>()
             .join("\n");
-        (prior, work.goal)
+        let mut offered: Vec<_> = db
+            .items
+            .iter()
+            .filter(|i| {
+                i.stage == Stage::Blocked
+                    && !unpublished
+                        .split_terminator('\0')
+                        .any(|path| i.failure.contains(path) || i.evidence.contains(path))
+            })
+            .filter_map(|i| recovery_candidate(c, &db, i, base))
+            .collect();
+        if !offered.is_empty() {
+            let offset = ((db.scans - 1) as usize * 6) % offered.len();
+            offered.rotate_left(offset);
+            offered.truncate(6);
+            for v in &offered {
+                prior.push('\n');
+                prior.push_str(&v.to_string());
+            }
+        }
+        (prior, work.goal, offered)
     };
     let current = || -> Result<bool> {
         let work = Work::load(c)?;
@@ -129,7 +272,9 @@ fn discover_with(
             let evidence = task["evidence"].as_str().context("missing scan evidence")?;
             // Cards and worker updates can arrive during the scan. Merge against live state.
             reports::collect(c, &mut db)?;
-            if !db
+            if matches!(task["action"].as_str(), Some("retry" | "prepare")) {
+                recover(c, &mut db, base, &offered, &task);
+            } else if !db
                 .items
                 .iter()
                 .any(|i| i.title().eq_ignore_ascii_case(title) || i.evidence == evidence)
@@ -571,6 +716,51 @@ fn next_job(db: &Db, paused: bool, now: DateTime<Utc>) -> Option<usize> {
 mod tests {
     use super::*;
     #[test]
+    fn discovery_recovery_is_revision_bound_and_cannot_replace_the_task() -> Result<()> {
+        let c: Config = serde_json::from_value(json!({
+            "name":"test","repository":"demo","repo":".","branch":"main",
+            "state":".","minutes":30,"port":4021,"available":["project","feature"]
+        }))?;
+        let mut parent = Item::new("original", "Original request", "original evidence".into());
+        parent.block_scope("Missing fixture");
+        let mut db = Db {
+            items: vec![parent],
+            ..Default::default()
+        };
+        let offer = recovery_candidate(&c, &db, &db.items[0], "A").unwrap();
+        let retry = json!({"action":"retry","recovery_key":offer["recovery_key"],
+            "title":"Replacement","evidence":"A new fixture covers the missing behavior."});
+        recover(&c, &mut db, "A", &[], &retry);
+        assert_eq!(db.items[0].stage, Stage::Blocked);
+        let offered = [offer];
+        let mut stale = db.clone();
+        stale.items[0].revision += 1;
+        recover(&c, &mut stale, "A", &offered, &retry);
+        assert_eq!(stale.items[0].stage, Stage::Blocked);
+        let mut setup = db.clone();
+        let mut prepare = retry.clone();
+        prepare["action"] = "prepare".into();
+        prepare["check"] = "feature".into();
+        recover(&c, &mut setup, "A", &offered, &prepare);
+        recover(&c, &mut setup, "A", &offered, &retry);
+        assert_eq!(setup.items.len(), 2);
+        assert_eq!(setup.items[0].order["report"]["unblocks"]["id"], "original");
+        assert_eq!(setup.items[1].stage, Stage::Blocked);
+        setup.items[0].block_scope("another blocker");
+        assert!(recovery_candidate(&c, &setup, &setup.items[0], "B").is_none());
+        recover(&c, &mut db, "A", &offered, &retry);
+        assert_eq!(db.items[0].stage, Stage::Queued);
+        assert_eq!(db.items[0].title(), "Original request");
+        assert_eq!(db.items[0].evidence, "original evidence");
+        db.items[0].block_scope("Still missing");
+        assert!(recovery_candidate(&c, &db, &db.items[0], "A").is_none());
+        assert!(recovery_candidate(&c, &db, &db.items[0], "B").is_some());
+        db.items[0].order["recoveryCount"] = 2.into();
+        assert!(recovery_candidate(&c, &db, &db.items[0], "B").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn experiment_archive_preserves_evidence_and_revokes_approval() {
         let mut i = Item::new("id", "benchmark", "observed".into());
         i.focus = "performance".into();
@@ -772,9 +962,9 @@ mod tests {
                 json!({"title":"candidate","check":"project","evidence":"example"}),
             ))
         };
-        discover_with(&c, &d, |prior, _, _| {
+        discover_with(&c, &d, "base", |prior, _, _| {
             assert!(prior.contains("submitted task"));
-            discover_with(&c, &d, |_, _, _| panic!("overlapping discovery"))?;
+            discover_with(&c, &d, "base", |_, _, _| panic!("overlapping discovery"))?;
             let mut db = d.lock().unwrap();
             assert_eq!(db.active.as_ref().unwrap()["id"], "current");
             assert!(db.scouting.is_some());
@@ -787,12 +977,12 @@ mod tests {
         assert_eq!(saved.items[1].stage, Stage::Ready);
         assert_eq!(saved.items[0].title(), "candidate");
         assert_eq!(saved.scans, 1);
-        discover_with(&c, &d, |_, _, _| panic!("early scan"))?;
+        discover_with(&c, &d, "base", |_, _, _| panic!("early scan"))?;
         d.lock().unwrap().next = Utc::now();
-        discover_with(&c, &d, |_, _, _| task())?;
+        discover_with(&c, &d, "base", |_, _, _| task())?;
         assert_eq!(c.read()?.items.len(), 2);
         d.lock().unwrap().next = Utc::now();
-        discover_with(&c, &d, |_, _, _| {
+        discover_with(&c, &d, "base", |_, _, _| {
             Work::update(&c, None, Some(true))?;
             Ok(Some(
                 json!({"title":"stale","check":"project","evidence":"discard"}),
@@ -800,7 +990,7 @@ mod tests {
         })?;
         assert_eq!(c.read()?.items.len(), 2);
         d.lock().unwrap().next = Utc::now();
-        discover_with(&c, &d, |_, _, _| panic!("paused scan"))?;
+        discover_with(&c, &d, "base", |_, _, _| panic!("paused scan"))?;
         Ok(())
     }
 }

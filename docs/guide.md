@@ -90,6 +90,8 @@ Before coding, Stoke derives up to six acceptance criteria from the card and the
 
 With both `performance` and `feature` enabled, Stoke can queue a separate benchmark when an optimization lacks a local workload. Look for **Benchmark** in the backlog. That card may add one generator only. Stoke checks its output independently and reviews it before the original optimization can run again. Each task gets one automatic benchmark attempt. Missing external inputs and inconclusive measurements stay in Review.
 
+Each scheduled scan also considers up to six blocked investigations. If the investigator finds concrete evidence that a blocker has cleared, Stoke rechecks the original task. With feature checks enabled it may instead queue a missing tool or fixture. It skips pending approvals, publication failures and tasks waiting for a linked card. An investigation gets at most one discovery retry per branch tip and two overall. Missing external inputs stay in Review.
+
 To link a prerequisite yourself, pass `--unblocks CARD_ID` to `stoke backlog add` for the prerequisite. Once that work is applied or merged, Stoke requeues the original blocked revision once. Opening a PR, closing a card or marking it clear does not resume the dependent task.
 
 ## Controls
