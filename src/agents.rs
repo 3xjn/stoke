@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const GEMINI: &str = "gemini-4-neon-medium";
+pub const GEMINI: &str = "gemini-helium-high";
 pub const SONNET: &str = "claude-sonnet-5-5";
 pub const CLAUDE: &str = "claude-opus-5-5";
 const MAX_REPLY: u64 = 16 * 1024;
