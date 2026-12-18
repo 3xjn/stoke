@@ -94,6 +94,18 @@ Each scheduled scan also considers up to six blocked investigations. If the inve
 
 To link a prerequisite yourself, pass `--unblocks CARD_ID` to `stoke backlog add` for the prerequisite. Once that work is applied or merged, Stoke requeues the original blocked revision once. Opening a PR, closing a card or marking it clear does not resume the dependent task.
 
+### Adopt a local feature
+
+If a blocked card already has a local implementation, a trusted agent or owner can select the commits explicitly. The project needs feature checks and GitHub auto-merge enabled. List consecutive non-merge commits from the current checkout in oldest-first order.
+
+```powershell
+stoke --project-name example/app adopt --id report-123456789abc --commit abcd123 --commit 2345def
+```
+
+Stoke takes only the selected changes and applies them to the GitHub branch in a disposable checkout. Staged and unstaged edits stay local. The command returns the selected file list and queues verification against the original request. Tests and independent review must pass before Stoke can open a PR. The resulting commit has a new ID. The original branch and commits stay in place.
+
+Use `--exclude path` to omit a file, `--amend followup.patch` to correct only selected files, `--test tests/example.rs=local-test.rs` to supply a new test, or `--evidence "Observed result"` to record observations for review. These are optional. Excluded files stay local. A conflict or a failed check stops publication. Select only changes suitable for the project's providers and GitHub destination.
+
 ## Controls
 
 ```powershell

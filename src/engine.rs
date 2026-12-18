@@ -17,7 +17,7 @@ pub(crate) fn progress(
 
 // T3 creates its own worktree at this exact SHA. Keep the user's HEAD,
 // index, FETCH_HEAD and remote-tracking branches independent of the worker.
-fn target(c: &Config) -> Result<String> {
+pub(crate) fn target(c: &Config) -> Result<String> {
     if !c.auto_merge {
         return git::head(&c.repo, &c.branch);
     }
@@ -326,7 +326,9 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
     );
     if policy.focus == "feature" && item.acceptance.is_empty() {
         ensure!(
-            item.stage == Stage::Queued && item.pending.is_none(),
+            (item.stage == Stage::Queued
+                || (item.stage == Stage::Checking && item.order["adoptedCommits"].is_array()))
+                && item.pending.is_none(),
             "Missing original feature criteria"
         );
         progress(
@@ -463,6 +465,10 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
     }
     progress(c, d, item.id(), item.title(), "review", agents::CLAUDE)?;
     let dir = git::checkout(repo, base)?;
+    if item.order["adoptedCommits"].is_array() {
+        let evidence = agents::assess_adoption(dir.path(), item, &measurement)?;
+        item.order["acceptanceEvidence"] = evidence;
+    }
     let mut review_context = item.review_context();
     review_context["project_goal"] = goal.into();
     review_context["prior_failure"] = item.failure.clone().into();
@@ -522,6 +528,9 @@ fn advance(c: &Config, d: &Shared, mut item: Item, base: &str) -> Result<()> {
             && item.reconciling.is_none()
         {
             item.archive_experiment();
+        } else if item.order["adoptedCommits"].is_array() {
+            // Never replace an explicitly selected patch with newly generated code.
+            item.stage = Stage::Blocked;
         } else if item.stage != Stage::Blocked {
             item.attempts += 1;
             item.stage = if item.attempts >= 3 {

@@ -1,3 +1,4 @@
+mod adopt;
 mod agents;
 mod board;
 mod engine;
@@ -63,6 +64,8 @@ enum Action {
         #[arg(long)]
         reason: String,
     },
+    /// Verify selected local commits against a blocked feature card before publishing.
+    Adopt(adopt::Input),
     /// Print current activity as JSON.
     Status,
     /// Queue a local finding, even when the worker is offline.
@@ -384,6 +387,7 @@ fn main() -> Result<()> {
             println!("{}", json!({"id":id,"stage":"blocked"}));
             Ok(())
         }
+        Action::Adopt(input) => adopt::submit(cfg, input),
         Action::ReportIssue(input) => reports::submit(cfg, input),
         Action::Status => {
             let mut db = cfg.read()?;

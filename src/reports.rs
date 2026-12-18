@@ -310,6 +310,7 @@ pub fn collect(cfg: &Config, db: &mut Db) -> Result<bool> {
     let mut changed = !additions.is_empty();
     additions.sort_by(|a, b| b.order["at"].as_str().cmp(&a.order["at"].as_str()));
     db.items.splice(0..0, additions);
+    changed |= adopt::collect(cfg, db)?;
     changed |= resume_unblocked(db);
     changed |= schedule_benchmarks(cfg, db);
     Ok(changed)
