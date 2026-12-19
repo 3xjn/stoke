@@ -178,7 +178,28 @@ fn candidate(root: &Path, base: &str, i: &Item, approval: &Approval) -> Result<S
     Ok(tree)
 }
 
+// Only the owner checkout selects attribution. Never take it from a proposed patch.
+fn bot_email(repo: &Path) -> Result<String> {
+    let config = git(repo, &["config", "--local", "--list", "--name-only"])?;
+    if !config
+        .lines()
+        .any(|key| key.eq_ignore_ascii_case("stoke.botEmail"))
+    {
+        return Ok("stoke@localhost".into());
+    }
+    let value = git(repo, &["config", "--local", "--get", "stoke.botEmail"])?;
+    let email = value.trim();
+    ensure!(
+        regex::Regex::new(r"^[1-9][0-9]*\+[a-z0-9-]+\[bot\]@users\.noreply\.github\.com$")?
+            .is_match(email),
+        "Expected a GitHub App bot noreply address in stoke.botEmail"
+    );
+    Ok(email.to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push(
+    repo: &Path,
     root: &Path,
     url: &str,
     branch: &str,
@@ -226,7 +247,7 @@ fn push(
             "-c",
             "user.name=stoke",
             "-c",
-            "user.email=stoke@localhost",
+            &format!("user.email={}", bot_email(repo)?),
             "commit-tree",
             tree,
             "-p",
@@ -380,7 +401,9 @@ fn publish(c: &Config, i: &Item) -> Result<Outcome> {
         anyhow::bail!("GitHub branch moved during verification");
     }
     let subject = format!("Fix in {}", i.files.first().context("No changed files")?);
-    let id = push(root, &url, &branch, &base, &tree, &subject, &i.source)?;
+    let id = push(
+        &c.repo, root, &url, &branch, &base, &tree, &subject, &i.source,
+    )?;
     check()?;
     let title = if i.order.get("report").is_some() {
         subject
@@ -639,7 +662,19 @@ mod tests {
         i.patch.push('x');
         assert!(candidate(root, &base, &i, &approval).is_err());
         let branch = "stoke/fix-abc";
-        let id = push(root, url, branch, &base, &tree, "fix", "abc")?;
+        assert_eq!(bot_email(repo)?, "stoke@localhost");
+        git(
+            repo,
+            &["config", "--local", "stoke.botEmail", "bad@example.invalid"],
+        )?;
+        assert!(bot_email(repo).is_err());
+        let email = "123+demo-app[bot]@users.noreply.github.com";
+        git(repo, &["config", "--local", "stoke.botEmail", email])?;
+        let id = push(repo, root, url, branch, &base, &tree, "fix", "abc")?;
+        assert_eq!(
+            git(&bare, &["show", "-s", "--format=%ae|%ce", &id])?.trim(),
+            format!("{email}|{email}")
+        );
         assert_eq!(
             git(&bare, &["show", "-s", "--format=%an|%cn", &id])?.trim(),
             "stoke|stoke"
@@ -648,8 +683,11 @@ mod tests {
         assert_eq!(git(&bare, &["rev-parse", "stoke/fix-abc^"])?.trim(), base);
         assert_eq!(git(&bare, &["show", "stoke/fix-abc:a.rs"])?.trim(), "good");
         assert!(git(&bare, &["show", "stoke/fix-abc:private.txt"]).is_err());
-        assert_eq!(push(root, url, branch, &base, &tree, "fix", "abc")?, id);
-        assert!(push(root, url, branch, &base, &tree, "fix", "other").is_err());
+        assert_eq!(
+            push(repo, root, url, branch, &base, &tree, "fix", "abc")?,
+            id
+        );
+        assert!(push(repo, root, url, branch, &base, &tree, "fix", "other").is_err());
         assert_eq!(git(&bare, &["rev-parse", branch])?.trim(), id);
         assert_eq!(
             fs::read_to_string(repo.join("a.rs"))?,
