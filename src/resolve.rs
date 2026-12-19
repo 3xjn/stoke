@@ -71,7 +71,7 @@ fn baseline(dir: &Path, base: &str, policy: &Policy, local: &str) -> Result<(Str
         None,
         &[
             "-c",
-            "user.name=Stoke",
+            "user.name=stoke",
             "-c",
             "user.email=stoke@localhost",
             "commit-tree",
@@ -162,7 +162,7 @@ mod tests {
             repo,
             &[
                 "-c",
-                "user.name=Stoke",
+                "user.name=stoke",
                 "-c",
                 "user.email=stoke@localhost",
                 "commit",

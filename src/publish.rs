@@ -224,7 +224,7 @@ fn push(
         None,
         &[
             "-c",
-            "user.name=Stoke",
+            "user.name=stoke",
             "-c",
             "user.email=stoke@localhost",
             "commit-tree",
@@ -640,6 +640,10 @@ mod tests {
         assert!(candidate(root, &base, &i, &approval).is_err());
         let branch = "stoke/fix-abc";
         let id = push(root, url, branch, &base, &tree, "fix", "abc")?;
+        assert_eq!(
+            git(&bare, &["show", "-s", "--format=%an|%cn", &id])?.trim(),
+            "stoke|stoke"
+        );
         assert_eq!(git(&bare, &["rev-parse", "main"])?.trim(), base);
         assert_eq!(git(&bare, &["rev-parse", "stoke/fix-abc^"])?.trim(), base);
         assert_eq!(git(&bare, &["show", "stoke/fix-abc:a.rs"])?.trim(), "good");
