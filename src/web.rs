@@ -308,13 +308,19 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
             if item.order["scopeBlocked"] == true {
                 item.restart_scope();
             }
+            if let Some(saved) = &mut item.report_checkpoint {
+                saved.attempts = 0;
+            }
             item.attempts = 0;
-            item.stage =
-                if item.reconciling.is_some() || item.pending.is_some() || item.patch.is_empty() {
-                    Stage::Queued
-                } else {
-                    Stage::Checking
-                };
+            item.stage = if item.report_checkpoint.is_some()
+                || item.reconciling.is_some()
+                || item.pending.is_some()
+                || item.patch.is_empty()
+            {
+                Stage::Queued
+            } else {
+                Stage::Checking
+            };
         }
         _ => anyhow::bail!("unavailable"),
     }

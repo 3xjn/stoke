@@ -1,6 +1,7 @@
 mod adopt;
 mod agents;
 mod board;
+mod checkpoint;
 mod engine;
 mod git;
 mod project;
@@ -177,6 +178,8 @@ pub struct Resolution {
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
 struct Item {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report_checkpoint: Option<checkpoint::Candidate>,
     order: V,
     stage: Stage,
     evidence: String,
@@ -253,6 +256,7 @@ impl Item {
     }
     // A retry must begin from the task itself, never from a rejected substitute.
     fn restart_scope(&mut self) {
+        self.report_checkpoint = None;
         self.order.as_object_mut().unwrap().remove("scopeBlocked");
         self.order.as_object_mut().unwrap().remove("needsBenchmark");
         self.failure.clear();

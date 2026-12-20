@@ -70,6 +70,9 @@ pub fn scout(c: &Config, d: &Shared) -> Result<()> {
 // Send only blocked investigations to discovery. Approvals, failed publications,
 // user rejections and work already waiting on a prerequisite stay independent.
 fn recovery_candidate(c: &Config, db: &Db, i: &Item, base: &str) -> Option<V> {
+    if i.report_checkpoint.is_some() {
+        return None;
+    }
     if i.stage != Stage::Blocked
         || i.pending.is_some()
         || i.publication.is_some()
@@ -375,33 +378,46 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
     }
     if item.stage == Stage::Queued {
         let retry = !item.failure.is_empty() || !item.patch.is_empty();
-        if item.check_input_at.is_none() {
-            progress(
-                c,
-                d,
-                item.id(),
-                item.title(),
-                if retry { "repair" } else { "execute" },
-                agents::SONNET,
-            )?;
-        }
-        let started_from = item
-            .pending
-            .as_ref()
-            .map_or_else(|| base.to_owned(), |t| t.base.clone());
-        let (output, dir) = match t3::execute(c, d, item, base, &policy, None) {
-            Ok(Some(result)) => result,
-            Ok(None) => return Ok(()),
-            Err(e) => {
-                item.stage = Stage::Blocked;
-                return Err(e);
+        let candidate = if let Some(saved) = item.report_checkpoint.clone() {
+            saved
+        } else {
+            if item.check_input_at.is_none() {
+                progress(
+                    c,
+                    d,
+                    item.id(),
+                    item.title(),
+                    if retry { "repair" } else { "execute" },
+                    agents::SONNET,
+                )?;
             }
+            let started_from = item
+                .pending
+                .as_ref()
+                .map_or_else(|| base.to_owned(), |t| t.base.clone());
+            let (output, dir) = match t3::execute(c, d, item, base, &policy, None) {
+                Ok(Some(result)) => result,
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    item.stage = Stage::Blocked;
+                    return Err(e);
+                }
+            };
+            agents::execution_scope(&output)?;
+            let (patch, files) = git::diff(&dir, &started_from, &policy)?;
+            ensure!(
+                patch.len() <= 480 * 1024,
+                "Patch too large for complete review"
+            );
+            checkpoint::Candidate::new(item, output, started_from, patch, files, vec![])
         };
-        let result = agents::execution(output)?;
-        if policy.focus == "feature" {
-            agents::verify_acceptance(&result, &item.acceptance)?;
-        }
-        let (patch, files) = git::diff(&dir, &started_from, &policy)?;
+        let checkpoint::Candidate {
+            result,
+            started_from,
+            patch,
+            files,
+            ..
+        } = checkpoint::validate(c, d, item, candidate, agents::correct_evidence)?;
         item.report(
             "execute",
             agents::SONNET,
@@ -421,10 +437,6 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
             return Ok(());
         }
         ensure!(!patch.is_empty(), "Worker left no changes for review");
-        ensure!(
-            patch.len() <= 480 * 1024,
-            "Patch too large for complete review"
-        );
         if item.order["report"]["benchmarkOnly"] == true {
             ensure!(
                 files.len() == 1 && git::is_generator(&files[0]),
@@ -435,6 +447,9 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
         item.patch = patch;
         item.files = files;
         item.base = started_from;
+        item.reviewed_scope.clear();
+        item.stage = Stage::Checking;
+        checkpoint::save(c, d, item)?;
     }
     item.resolution = None;
     progress(c, d, item.id(), item.title(), "testing", "")?;
@@ -511,7 +526,13 @@ fn advance(c: &Config, d: &Shared, mut item: Item, base: &str) -> Result<()> {
         let msg = item.failure.clone();
         item.report("check", "Stoke", &msg);
         // Never retry a landing automatically. Recheck and request a new click.
-        if item.order["adoptedCommits"].is_array() && !applying {
+        if let Some(saved) = &item.report_checkpoint {
+            item.stage = if saved.attempts >= 2 || item.stage == Stage::Blocked {
+                Stage::Blocked
+            } else {
+                Stage::Queued
+            };
+        } else if item.order["adoptedCommits"].is_array() && !applying {
             // A failed adoption retains the exact selection for recheck or amendment.
             item.stage = Stage::Blocked;
         } else if err.is::<agents::CoverageGap>() && !applying && item.reconciling.is_none() {

@@ -94,6 +94,10 @@ Each scheduled scan also considers up to six blocked investigations. If the inve
 
 To link a prerequisite yourself, pass `--unblocks CARD_ID` to `stoke backlog add` for the prerequisite. Once that work is applied or merged, Stoke requeues the original blocked revision once. Opening a PR, closing a card or marking it clear does not resume the dependent task.
 
+**Correcting report** means Stoke saved the candidate diff, base and report before asking Sonnet to fix a summary, Inbox brief or feature evidence entry. Sonnet has no tools for this step. It cannot change the patch, verdict or scope. Two automatic attempts are available per candidate across restarts. If both fail, retrying the blocked card resumes report correction. A change still needs verification and independent review. A scope rejection or missing execution verdict cannot be corrected this way.
+
+The T3 bridge checks the complete message against the 120,000 UTF-16 unit limit. It can move the patch, input JSON or entire assignment into a local file under ~/.local/state/stoke/drafts. Workers need read access to that directory. Drafts may contain private code and remain on disk. Only remove them after the corresponding runs have finished.
+
 ### Adopt a local feature
 
 If a blocked card already has a local implementation, a trusted agent or owner can select the commits explicitly. The project needs feature checks and GitHub auto-merge enabled. List consecutive non-merge commits from the current checkout in oldest-first order.

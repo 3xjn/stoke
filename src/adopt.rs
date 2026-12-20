@@ -269,6 +269,7 @@ pub fn collect(c: &Config, db: &mut Db) -> Result<bool> {
             i.reviewed_scope.clear();
         }
         i.focus = "feature".into();
+        i.report_checkpoint = None;
         i.patch = p.patch;
         i.files = p.files;
         i.base = p.base;
