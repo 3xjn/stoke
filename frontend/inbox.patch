@@ -127,7 +127,7 @@ index 00000000..d7a34f53
 +});
 diff --git a/apps/server/stoke.mjs b/apps/server/stoke.mjs
 new file mode 100644
-index 00000000..d7b7d9cb
+index 00000000..75dfbfaa
 --- /dev/null
 +++ b/apps/server/stoke.mjs
 @@ -0,0 +1,226 @@
@@ -234,7 +234,7 @@ index 00000000..d7b7d9cb
 +          clientRequestId: input.requestId,
 +          ...(plainJson ? {} : { outputSchema: input.outputSchema }),
 +          modelSelection: { instanceId: input.provider, model: input.model },
-+          runtimeMode: "auto",
++          runtimeMode: "full-access",
 +          workspaceStrategy: {
 +            type: "worktree",
 +            baseRef: input.base,
@@ -358,7 +358,7 @@ index 00000000..d7b7d9cb
 +  process.exitCode = 1;
 +}
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 2ed4e08..1d99d2f 100644
+index 2ed4e087..1d99d2f9 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
 @@ -270,6 +270,7 @@ import {
@@ -393,7 +393,7 @@ index 2ed4e08..1d99d2f 100644
          }
        >
 diff --git a/apps/web/src/components/sidebar/mainAppLocation.ts b/apps/web/src/components/sidebar/mainAppLocation.ts
-index f5309e6..8456277 100644
+index f5309e68..84562778 100644
 --- a/apps/web/src/components/sidebar/mainAppLocation.ts
 +++ b/apps/web/src/components/sidebar/mainAppLocation.ts
 @@ -16,7 +16,9 @@ export function isAppModalPage(pathname: string) {
@@ -409,7 +409,7 @@ index f5309e6..8456277 100644
  
 diff --git a/apps/web/src/projectExtensions/ProjectExtensionLinks.tsx b/apps/web/src/projectExtensions/ProjectExtensionLinks.tsx
 new file mode 100644
-index 0000000..e13f314
+index 00000000..e13f3146
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/ProjectExtensionLinks.tsx
 @@ -0,0 +1,23 @@
@@ -438,7 +438,7 @@ index 0000000..e13f314
 +}
 diff --git a/apps/web/src/projectExtensions/registry.ts b/apps/web/src/projectExtensions/registry.ts
 new file mode 100644
-index 0000000..8b00a79
+index 00000000..8b00a797
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/registry.ts
 @@ -0,0 +1,27 @@
@@ -471,12 +471,22 @@ index 0000000..8b00a79
 +];
 diff --git a/apps/web/src/projectExtensions/stoke/Board.tsx b/apps/web/src/projectExtensions/stoke/Board.tsx
 new file mode 100644
-index 0000000..2b6e43b
+index 00000000..cd190d2b
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/Board.tsx
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,724 @@
 +import { T, useGT, useMessages } from "gt-react";
-+import { ArrowUpIcon, CheckIcon, ChevronDownIcon, PlusIcon, Undo2Icon } from "lucide-react";
++import {
++  ArrowUpIcon,
++  BotIcon,
++  CheckIcon,
++  ChevronDownIcon,
++  ImageIcon,
++  Maximize2Icon,
++  Minimize2Icon,
++  PlusIcon,
++  Undo2Icon,
++} from "lucide-react";
 +import { useState, type ComponentType } from "react";
 +import { ProjectFavicon } from "~/components/ProjectFavicon";
 +import { Badge } from "~/components/ui/badge";
@@ -496,7 +506,7 @@ index 0000000..2b6e43b
 +import { Textarea } from "~/components/ui/textarea";
 +import { cn } from "~/lib/utils";
 +import { useEnvironmentQuery } from "~/state/query";
-+import { activityAtom, issueTitle, type Issue } from "./history";
++import { activityAtom, issueTitle, previewUrl, type CardPreview, type Issue } from "./history";
 +import type { InboxIssue } from "./StokeInbox";
 +
 +type Source = Pick<InboxIssue, "projectName" | "feed" | "project">;
@@ -531,6 +541,245 @@ index 0000000..2b6e43b
 +
 +function cardTitle(card: Issue) {
 +  return card.report?.title ?? (card.manualCard ? card.title : issueTitle(card.title));
++}
++
++type ModelKind = "neon" | "helium" | "opus" | "sonnet" | "astra";
++
++function shortModel(name: string): ModelKind | undefined {
++  const lower = name.toLowerCase();
++  if (lower.includes("neon")) return "neon";
++  if (lower.includes("helium")) return "helium";
++  if (lower.includes("opus")) return "opus";
++  if (lower.includes("sonnet")) return "sonnet";
++  if (lower.includes("astra")) return "astra";
++  return undefined;
++}
++
++function cardModel(card: Issue): ModelKind | undefined {
++  if (card.wave?.neon) return "neon";
++  if (card.wave?.astra) return "astra";
++  for (let i = card.reports.length - 1; i >= 0; i -= 1) {
++    const report = card.reports[i];
++    if (report?.skill === "execute") {
++      const label = shortModel(report.model);
++      if (label) return label;
++    }
++  }
++  return undefined;
++}
++
++function ModelName({ model }: { model: ModelKind }) {
++  switch (model) {
++    case "neon":
++      return <T>Neon</T>;
++    case "helium":
++      return <T>Helium</T>;
++    case "opus":
++      return <T>Opus</T>;
++    case "sonnet":
++      return <T>Sonnet</T>;
++    case "astra":
++      return <T>Astra</T>;
++  }
++}
++
++export function CardPreviewImage({
++  port,
++  preview,
++  fallbackAlt,
++  variant,
++}: {
++  port: number;
++  preview: CardPreview;
++  fallbackAlt: string;
++  variant: "thumb" | "detail";
++}) {
++  const gt = useGT();
++  const src = previewUrl(port, preview.file);
++  const [brokenSrc, setBrokenSrc] = useState<string>();
++  const [expanded, setExpanded] = useState(false);
++  if (brokenSrc === src) {
++    return (
++      <div className="flex items-center gap-2 rounded-md border border-dashed bg-muted/30 px-2.5 py-2 text-2xs text-muted-foreground">
++        <ImageIcon className="size-3.5 shrink-0" />
++        <span className="truncate">
++          <T>Preview unavailable</T>
++        </span>
++      </div>
++    );
++  }
++  const alt = preview.caption || fallbackAlt;
++
++  if (variant === "thumb") {
++    return (
++      <figure className="overflow-hidden rounded-md border border-border/70 bg-black/80">
++        <img
++          src={src}
++          alt={alt}
++          decoding="async"
++          referrerPolicy="no-referrer"
++          onError={() => setBrokenSrc(src)}
++          className="max-h-36 w-full object-contain object-center"
++        />
++        {preview.caption && (
++          <figcaption className="truncate border-t border-border/50 bg-background/90 px-2 py-1 text-2xs leading-4 text-muted-foreground">
++            {preview.caption}
++          </figcaption>
++        )}
++      </figure>
++    );
++  }
++
++  return (
++    <figure className="overflow-hidden rounded-lg border bg-black/85">
++      <button
++        type="button"
++        onClick={() => setExpanded((open) => !open)}
++        aria-label={expanded ? gt`Shrink preview` : gt`Expand preview`}
++        className="group/preview relative block w-full cursor-zoom-in focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++      >
++        <img
++          src={src}
++          alt={alt}
++          decoding="async"
++          referrerPolicy="no-referrer"
++          onError={() => setBrokenSrc(src)}
++          className={cn(
++            "w-full object-contain object-center transition-all",
++            expanded ? "max-h-[75vh] cursor-zoom-out" : "max-h-80",
++          )}
++        />
++        <span
++          aria-hidden
++          className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md bg-background/85 px-1.5 py-1 text-2xs text-foreground opacity-0 backdrop-blur-xs transition-opacity group-hover/preview:opacity-100"
++        >
++          {expanded ? <Minimize2Icon className="size-3" /> : <Maximize2Icon className="size-3" />}
++        </span>
++      </button>
++      {preview.caption && (
++        <figcaption className="border-t bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground wrap-anywhere select-text">
++          {preview.caption}
++        </figcaption>
++      )}
++    </figure>
++  );
++}
++
++function RoadmapProgress({ source, showProject }: { source: Source; showProject: boolean }) {
++  const gt = useGT();
++  const { data } = useEnvironmentQuery(activityAtom(source.feed.port), useMessages());
++  const [focusedIndex, setFocusedIndex] = useState<number>();
++  const roadmap = data?.roadmap;
++  if (!roadmap || !roadmap.milestones.length) return null;
++
++  const active =
++    roadmap.milestones.find((milestone) => milestone.status === "active") ??
++    roadmap.milestones.at(-1);
++  const focused =
++    roadmap.milestones.find((milestone) => milestone.index === focusedIndex) ?? active;
++  const completedCount = roadmap.milestones.filter((m) => m.status === "done").length;
++
++  return (
++    <div className="space-y-2.5 rounded-xl border bg-muted/20 p-3">
++      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
++        {showProject && <ProjectLabel source={source} />}
++        <span className="text-xs font-medium text-foreground">
++          {roadmap.done ? (
++            <T>Roadmap complete</T>
++          ) : (
++            gt`Milestone ${roadmap.index + 1} of ${roadmap.total}`
++          )}
++        </span>
++        {active && !roadmap.done && (
++          <span className="text-xs text-muted-foreground tabular-nums">
++            {active.total > 0
++              ? gt`${active.landed}/${active.total} cards landed`
++              : roadmap.planned
++                ? gt`Verifying integration`
++                : gt`Planning milestone`}
++          </span>
++        )}
++        <div className="ms-auto flex items-center gap-2">
++          {Boolean(roadmap.neonBudget) && (
++            <Badge variant="outline" size="sm">
++              <BotIcon />
++              {gt`Neon ${roadmap.neonUsed ?? 0}/${roadmap.neonBudget}`}
++            </Badge>
++          )}
++          <span className="text-xs text-muted-foreground tabular-nums">
++            {gt`${completedCount}/${roadmap.total} done`}
++          </span>
++        </div>
++      </div>
++      <div className="flex items-center gap-1" aria-hidden>
++        {roadmap.milestones.map((milestone) => {
++          const fill =
++            milestone.status === "done"
++              ? 100
++              : milestone.status === "active"
++                ? milestone.total > 0
++                  ? Math.max(10, Math.round((milestone.landed / milestone.total) * 100))
++                  : 12
++                : 0;
++          return (
++            <div
++              key={milestone.index}
++              className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted"
++            >
++              <div
++                className={cn(
++                  "h-full rounded-full transition-all",
++                  milestone.status === "done" ? "bg-success" : "bg-info",
++                )}
++                style={{ width: `${fill}%` }}
++              />
++            </div>
++          );
++        })}
++      </div>
++      <div className="flex flex-wrap items-center gap-1.5">
++        {roadmap.milestones.map((milestone) => {
++          const isFocused = focused?.index === milestone.index;
++          return (
++            <button
++              key={milestone.index}
++              type="button"
++              aria-pressed={isFocused}
++              onClick={() =>
++                setFocusedIndex((prev) => (prev === milestone.index ? undefined : milestone.index))
++              }
++              className={cn(
++                "inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-2xs leading-4 transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++                milestone.status === "done"
++                  ? "border-success/30 bg-success/10 text-success-foreground"
++                  : milestone.status === "active"
++                    ? "border-info/40 bg-info/15 font-medium text-foreground"
++                    : "border-border/60 bg-background/50 text-muted-foreground hover:text-foreground",
++                isFocused && "ring-1 ring-inset ring-foreground/40",
++              )}
++            >
++              {milestone.status === "done" && <CheckIcon className="size-3" />}
++              <span className="tabular-nums">{`M${milestone.index}`}</span>
++              {milestone.status === "active" && milestone.total > 0 && (
++                <span className="text-muted-foreground tabular-nums">
++                  {`${milestone.landed}/${milestone.total}`}
++                </span>
++              )}
++            </button>
++          );
++        })}
++      </div>
++      {focused && (
++        <p className="text-xs leading-5 text-muted-foreground wrap-anywhere">
++          <span className="me-1.5 font-medium text-foreground tabular-nums">{`M${focused.index}`}</span>
++          {focused.outcome}
++        </p>
++      )}
++      {roadmap.problem && (
++        <p className="text-xs leading-5 text-warning-foreground wrap-anywhere">{roadmap.problem}</p>
++      )}
++    </div>
++  );
 +}
 +
 +function ProjectLabel({ source }: { source: Source }) {
@@ -711,7 +960,11 @@ index 0000000..2b6e43b
 +  const gt = useGT();
 +  const [create, setCreate] = useState<Source>();
 +  const [selected, setSelected] = useState<string>();
++  const [onlyPreviews, setOnlyPreviews] = useState(false);
 +  const key = (card: InboxIssue) => `${card.feed.port}:${card.id}`;
++  const previewCards = issues.filter((card) => Boolean(card.preview));
++  const previewCount = previewCards.length;
++  const visibleIssues = onlyPreviews && previewCount > 0 ? previewCards : issues;
 +  const current = issues.find((card) => key(card) === selected);
 +  const lanes = [
 +    { stage: "backlog", label: gt`Backlog`, dot: "bg-muted-foreground/60" },
@@ -725,12 +978,80 @@ index 0000000..2b6e43b
 +  }
 +  return (
 +    <section className="@container space-y-4">
++      {sources.map((source) => (
++        <RoadmapProgress key={source.feed.port} source={source} showProject={sources.length > 1} />
++      ))}
++      {previewCards.length > 0 && (
++        <div className="space-y-2 rounded-xl border bg-muted/20 p-3">
++          <div className="flex items-center justify-between gap-2">
++            <h2 className="flex items-center gap-1.5 text-xs font-medium text-foreground">
++              <ImageIcon className="size-3.5 text-muted-foreground" />
++              <T>Recent demos</T>
++              <span className="text-muted-foreground tabular-nums">{previewCount}</span>
++            </h2>
++            <Button
++              size="xs"
++              variant={onlyPreviews ? "secondary" : "ghost"}
++              aria-pressed={onlyPreviews}
++              onClick={() => setOnlyPreviews((on) => !on)}
++            >
++              {onlyPreviews ? <T>Show all cards</T> : <T>Filter board to demos</T>}
++            </Button>
++          </div>
++          <div className="grid grid-cols-2 gap-2.5 @lg:grid-cols-3 @min-[56rem]:grid-cols-6">
++            {previewCards.slice(0, 6).map((card) => {
++              const preview = card.preview;
++              if (!preview) return null;
++              return (
++                <button
++                  key={key(card)}
++                  type="button"
++                  aria-haspopup="dialog"
++                  onClick={() => setSelected(key(card))}
++                  className="group/demo flex min-w-0 cursor-pointer flex-col overflow-hidden rounded-lg border bg-background text-start transition-colors hover:border-foreground/30 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++                >
++                  <div className="aspect-4/3 w-full overflow-hidden bg-black/85">
++                    <img
++                      src={previewUrl(card.feed.port, preview.file)}
++                      alt={preview.caption || cardTitle(card)}
++                      decoding="async"
++                      referrerPolicy="no-referrer"
++                      className="size-full object-contain object-center transition-transform duration-200 group-hover/demo:scale-[1.03]"
++                    />
++                  </div>
++                  <div className="space-y-0.5 p-2">
++                    <span className="block truncate text-xs leading-4 font-medium">
++                      {cardTitle(card)}
++                    </span>
++                    {preview.caption && (
++                      <span className="block truncate text-2xs leading-4 text-muted-foreground">
++                        {preview.caption}
++                      </span>
++                    )}
++                  </div>
++                </button>
++              );
++            })}
++          </div>
++        </div>
++      )}
 +      <div className="flex flex-wrap items-center gap-3">
 +        <p className="min-w-0 flex-[1_1_16rem] text-xs leading-5 text-muted-foreground">
 +          <T>
 +            Stoke picks up work automatically. Your cards and reports come before new scan results.
 +          </T>
 +        </p>
++        {previewCount > 0 && (
++          <Button
++            size="sm"
++            variant={onlyPreviews ? "secondary" : "outline"}
++            aria-pressed={onlyPreviews}
++            onClick={() => setOnlyPreviews((on) => !on)}
++          >
++            <ImageIcon />
++            {gt`Demos (${previewCount})`}
++          </Button>
++        )}
 +        {sources.length > 1 ? (
 +          <Menu>
 +            <MenuTrigger render={<Button size="sm" />}>
@@ -758,7 +1079,7 @@ index 0000000..2b6e43b
 +      </div>
 +      <div className="grid grid-cols-1 items-start gap-3 @lg:grid-cols-2 @min-[56rem]:grid-cols-4">
 +        {lanes.map(({ stage, label, dot }) => {
-+          const cards = issues.filter((card) => stageFor(card) === stage);
++          const cards = visibleIssues.filter((card) => stageFor(card) === stage);
 +          if (stage === "backlog")
 +            cards.sort(
 +              (a, b) =>
@@ -773,38 +1094,71 @@ index 0000000..2b6e43b
 +                {label}
 +                <span className="text-xs text-muted-foreground tabular-nums">{cards.length}</span>
 +              </h2>
-+              {cards.map((card) => (
-+                <button
-+                  type="button"
-+                  key={key(card)}
-+                  aria-haspopup="dialog"
-+                  onClick={() => setSelected(key(card))}
-+                  className="block w-full min-w-0 cursor-pointer space-y-2 rounded-lg border bg-background p-3 text-start hover:border-foreground/30 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-+                >
-+                  <ProjectLabel source={card} />
-+                  <span className="block text-sm leading-5 font-medium wrap-anywhere">
-+                    {cardTitle(card)}
-+                  </span>
-+                  {card.waitingFor?.length ? (
-+                    <Status issue={card} />
-+                  ) : card.backlog ? (
-+                    card.priority ? (
-+                      <Badge variant="info">
-+                        <T>Prioritized</T>
-+                      </Badge>
-+                    ) : card.id.startsWith("scan-") ? (
-+                      <Badge variant="secondary">
-+                        <T>Scan</T>
-+                      </Badge>
-+                    ) : null
-+                  ) : (
-+                    !card.manualCard && <Status issue={card} />
-+                  )}
-+                </button>
-+              ))}
++              {cards.map((card) => {
++                const model = cardModel(card);
++                const blurb = !card.preview ? (card.brief?.fix ?? card.measurement) : undefined;
++                return (
++                  <button
++                    type="button"
++                    key={key(card)}
++                    aria-haspopup="dialog"
++                    onClick={() => setSelected(key(card))}
++                    className="group/card block w-full min-w-0 cursor-pointer space-y-2 rounded-lg border bg-background p-3 text-start hover:border-foreground/30 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++                  >
++                    <div className="flex items-center justify-between gap-2">
++                      <ProjectLabel source={card} />
++                      {model && (
++                        <span
++                          className={cn(
++                            "shrink-0 rounded-sm px-1.5 py-0.5 text-3xs leading-none font-medium",
++                            model === "neon"
++                              ? "bg-info/15 text-info-foreground"
++                              : "bg-muted text-muted-foreground",
++                          )}
++                        >
++                          <ModelName model={model} />
++                        </span>
++                      )}
++                    </div>
++                    <span className="block text-sm leading-5 font-medium wrap-anywhere">
++                      {cardTitle(card)}
++                    </span>
++                    {card.preview && (
++                      <CardPreviewImage
++                        port={card.feed.port}
++                        preview={card.preview}
++                        fallbackAlt={cardTitle(card)}
++                        variant="thumb"
++                      />
++                    )}
++                    {blurb && (
++                      <span className="line-clamp-2 block text-xs leading-4 text-muted-foreground wrap-anywhere">
++                        {blurb}
++                      </span>
++                    )}
++                    <div className="flex flex-wrap items-center gap-1.5">
++                      {card.waitingFor?.length ? (
++                        <Status issue={card} />
++                      ) : card.backlog ? (
++                        card.priority ? (
++                          <Badge variant="info">
++                            <T>Prioritized</T>
++                          </Badge>
++                        ) : card.id.startsWith("scan-") ? (
++                          <Badge variant="secondary">
++                            <T>Scan</T>
++                          </Badge>
++                        ) : null
++                      ) : (
++                        !card.manualCard && <Status issue={card} />
++                      )}
++                    </div>
++                  </button>
++                );
++              })}
 +              {!cards.length && (
 +                <p className="py-5 text-center text-xs text-muted-foreground">
-+                  {filtered ? <T>No matches</T> : <T>No cards</T>}
++                  {filtered || onlyPreviews ? <T>No matches</T> : <T>No cards</T>}
 +                </p>
 +              )}
 +            </section>
@@ -847,10 +1201,10 @@ index 0000000..2b6e43b
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
 new file mode 100644
-index 0000000..e71d193
+index 00000000..e90f3e10
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,1766 @@
+@@ -0,0 +1,1777 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -858,6 +1212,8 @@ index 0000000..e71d193
 +import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 +import { ThreadId } from "@t3tools/contracts";
 +import { Link } from "@tanstack/react-router";
++import * as Schema from "effect/Schema";
++import { useLocalStorage } from "~/hooks/useLocalStorage";
 +import { useProjects, useQuietThreadShell } from "~/state/entities";
 +import { buildThreadRouteParams } from "~/threadRoutes";
 +import { Menu, MenuTrigger, MenuItem, MenuPopup, MenuSeparator } from "~/components/ui/menu";
@@ -891,7 +1247,7 @@ index 0000000..e71d193
 +import { Button } from "~/components/ui/button";
 +import { Textarea } from "~/components/ui/textarea";
 +import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
-+import { Board } from "./Board";
++import { Board, CardPreviewImage } from "./Board";
 +import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "~/components/ui/collapsible";
 +import {
 +  Empty,
@@ -1546,6 +1902,14 @@ index 0000000..e71d193
 +  const ids = commitIds(issue);
 +  return (
 +    <div className={cn("min-w-0 space-y-4", !compact && "px-4 pb-5 sm:ps-11 sm:pe-6")}>
++      {issue.preview && (
++        <CardPreviewImage
++          port={issue.feed.port}
++          preview={issue.preview}
++          fallbackAlt={issue.report?.title ?? issueTitle(issue.title)}
++          variant="detail"
++        />
++      )}
 +      {issue.description && issue.description !== issue.report?.evidence && (
 +        <p className="text-sm whitespace-pre-wrap wrap-anywhere select-text">{issue.description}</p>
 +      )}
@@ -2358,7 +2722,7 @@ index 0000000..e71d193
 +      representative;
 +    return { ...icon, key, candidates, fallbackProjects: groupIconFallbacks(candidates, icon) };
 +  });
-+  const [filter, setFilter] = useState<string>();
++  const [filter, setFilter] = useLocalStorage(`stoke.projectFilter.${primary}`, "", Schema.String);
 +  const [board, setBoard] = useState(false);
 +  const selected = projects.find((p) => p.key === filter);
 +  const projectName = (p: (typeof projects)[number]) =>
@@ -2416,6 +2780,7 @@ index 0000000..e71d193
 +            o.brief?.issue,
 +            o.brief?.fix,
 +            o.brief?.verification,
++            o.preview?.caption,
 +            o.experimentReason,
 +            ...(o.acceptance ?? []),
 +            ...(o.acceptanceEvidence ?? []),
@@ -2484,7 +2849,7 @@ index 0000000..e71d193
 +              <ChevronDownIcon />
 +            </MenuTrigger>
 +            <MenuPopup align="start">
-+              <MenuItem onClick={() => setFilter(undefined)}>
++              <MenuItem onClick={() => setFilter("")}>
 +                <T>All projects</T>
 +              </MenuItem>
 +              <MenuSeparator />
@@ -2619,10 +2984,10 @@ index 0000000..e71d193
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/history.ts b/apps/web/src/projectExtensions/stoke/history.ts
 new file mode 100644
-index 0000000..ef4e46d
+index 00000000..2d5441ac
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/history.ts
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,297 @@
 +import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 +import * as Effect from "effect/Effect";
 +import { Atom } from "effect/reactivity";
@@ -2659,6 +3024,12 @@ index 0000000..ef4e46d
 +  thread_id: Schema.optional(Schema.String),
 +  created_at: Schema.String,
 +});
++
++const CardPreview = Schema.Struct({
++  file: Schema.String,
++  caption: Schema.optional(Schema.NullOr(Schema.String)),
++});
++export type CardPreview = typeof CardPreview.Type;
 +
 +const Order = Schema.Struct({
 +  boardStage: Schema.optional(Schema.Literals(["backlog", "working", "review", "done"])),
@@ -2711,6 +3082,24 @@ index 0000000..ef4e46d
 +      verification: Schema.String,
 +    }),
 +  ),
++  preview: Schema.optional(Schema.NullOr(CardPreview)),
++  wave: Schema.optional(
++    Schema.NullOr(
++      Schema.Struct({
++        neon: Schema.optional(Schema.NullOr(Schema.Boolean)),
++        astra: Schema.optional(Schema.NullOr(Schema.Boolean)),
++        round: Schema.optional(Schema.NullOr(Schema.Number)),
++      }),
++    ),
++  ),
++  roadmap: Schema.optional(
++    Schema.NullOr(
++      Schema.Struct({
++        milestone: Schema.optional(Schema.NullOr(Schema.String)),
++        outcome: Schema.optional(Schema.NullOr(Schema.String)),
++      }),
++    ),
++  ),
 +  report: Schema.optional(SubmittedReport),
 +  id: Schema.String,
 +  title: Schema.String,
@@ -2756,6 +3145,10 @@ index 0000000..ef4e46d
 +}
 +
 +export const projectsUrl = "http://127.0.0.1:3939/api/projects";
++
++export function previewUrl(port: number, file: string) {
++  return `http://127.0.0.1:${port}/api/history/preview/${encodeURIComponent(file)}`;
++}
 +const Feed = Schema.Struct({
 +  root: Schema.String,
 +  port: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 })),
@@ -2848,6 +3241,28 @@ index 0000000..ef4e46d
 +});
 +export type WorkSettings = typeof WorkSettings.Type;
 +
++const RoadmapMilestone = Schema.Struct({
++  index: Schema.Number,
++  outcome: Schema.String,
++  status: Schema.Literals(["done", "active", "upcoming"]),
++  landed: Schema.Number,
++  total: Schema.Number,
++});
++
++const RoadmapSummary = Schema.Struct({
++  outcome: Schema.String,
++  index: Schema.Number,
++  total: Schema.Number,
++  done: Schema.Boolean,
++  planned: Schema.Boolean,
++  currentOutcome: Schema.optional(Schema.NullOr(Schema.String)),
++  neonUsed: Schema.optional(Schema.NullOr(Schema.Number)),
++  neonBudget: Schema.optional(Schema.NullOr(Schema.Number)),
++  problem: Schema.optional(Schema.NullOr(Schema.String)),
++  milestones: Schema.Array(RoadmapMilestone),
++});
++export type RoadmapSummary = typeof RoadmapSummary.Type;
++
 +const Activity = Schema.Struct({
 +  settings: Schema.optional(WorkSettings),
 +  state: Schema.String,
@@ -2855,6 +3270,7 @@ index 0000000..ef4e46d
 +  pending: Schema.Number,
 +  cooldown: Schema.optional(Schema.String),
 +  discovery: Schema.optional(Schema.Struct({ minutes: Schema.Number, next: Schema.String })),
++  roadmap: Schema.optional(Schema.NullOr(RoadmapSummary)),
 +  active: Schema.Array(
 +    Schema.Struct({
 +      ...Task,
@@ -2870,7 +3286,7 @@ index 0000000..ef4e46d
 +  Atom.make(read(port, "/activity", Activity)),
 +);
 diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
-index adae0ab..aa91932 100644
+index adae0ab0..aa919326 100644
 --- a/apps/web/src/routeTree.gen.ts
 +++ b/apps/web/src/routeTree.gen.ts
 @@ -53,6 +53,7 @@ import { Route as ChatSettingsArchivedRouteImport } from './routes/_chat.setting
@@ -2974,7 +3390,7 @@ index adae0ab..aa91932 100644
  }
 diff --git a/apps/web/src/routes/_chat.extensions.$extensionId.tsx b/apps/web/src/routes/_chat.extensions.$extensionId.tsx
 new file mode 100644
-index 0000000..679ea86
+index 00000000..679ea86f
 --- /dev/null
 +++ b/apps/web/src/routes/_chat.extensions.$extensionId.tsx
 @@ -0,0 +1,41 @@
