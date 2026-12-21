@@ -1746,7 +1746,7 @@ new file mode 100644
 +                      : "border-transparent text-muted-foreground hover:text-foreground",
 +                  )}
 +                >
-+                  <T>Reviewer</T>
++                  <T>Review</T>
 +                </button>
 +              )}
 +              {hasDiff && (
@@ -1849,7 +1849,7 @@ diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,2347 @@
+@@ -0,0 +1,2371 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -2876,16 +2876,16 @@ new file mode 100644
 +  issue,
 +  defaultOpen = false,
 +  rich = false,
++  verified = false,
 +}: {
 +  issue: Issue;
 +  defaultOpen?: boolean;
 +  rich?: boolean;
++  verified?: boolean;
 +}) {
++  const gt = useGT();
 +  const criteria = issue.acceptance;
 +  if (!criteria?.length) return null;
-+  const evidencedCount = criteria.filter((_, index) =>
-+    Boolean(issue.acceptanceEvidence?.[index]?.trim()),
-+  ).length;
 +  if (rich) {
 +    return (
 +      <section className="space-y-2.5">
@@ -2894,7 +2894,7 @@ new file mode 100644
 +            <T>Acceptance criteria</T>
 +          </h3>
 +          <span className="font-mono text-2xs text-muted-foreground tabular-nums">
-+            {evidencedCount > 0 ? `${evidencedCount}/${criteria.length}` : criteria.length}
++            {verified ? gt`${criteria.length}/${criteria.length} verified` : criteria.length}
 +          </span>
 +        </div>
 +        <ul className="divide-y divide-border/60 border-t border-border/60">
@@ -2902,7 +2902,7 @@ new file mode 100644
 +            const evidence = issue.acceptanceEvidence?.[index]?.trim();
 +            return (
 +              <li key={criterion} className="flex items-start gap-2.5 py-2.5 text-sm">
-+                {evidence ? (
++                {verified ? (
 +                  <CheckCircle2Icon
 +                    aria-hidden
 +                    className="mt-0.5 size-4 shrink-0 text-success-foreground"
@@ -2914,14 +2914,14 @@ new file mode 100644
 +                  />
 +                )}
 +                <div className="min-w-0 flex-1 space-y-1">
-+                  <p className="text-xs leading-5 font-medium text-foreground wrap-anywhere select-text">
++                  <p className="text-xs leading-5 text-foreground/90 wrap-anywhere select-text">
 +                    {criterion}
 +                  </p>
 +                  {evidence && (
 +                    <details className="group/ev">
 +                      <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-2xs text-muted-foreground hover:text-foreground">
 +                        <ChevronRightIcon aria-hidden className="size-3 group-open/ev:rotate-90" />
-+                        <T>Verification output</T>
++                        {verified ? <T>Verification output</T> : <T>Implementer evidence</T>}
 +                      </summary>
 +                      <p className="mt-1 border-s-2 border-border ps-2.5 text-xs leading-5 whitespace-pre-wrap wrap-anywhere text-muted-foreground select-text">
 +                        {evidence}
@@ -3015,9 +3015,14 @@ new file mode 100644
 +  const rejection = issue.reports
 +    .toReversed()
 +    .find((r) => r.summary.startsWith("Independent review rejected the fix:"));
-+  const reviewingNow = issue.live?.stage === "review";
-+  const testingNow = issue.live?.stage === "testing";
-+  const nowMs = useNowSecond(Boolean((testingNow || reviewingNow) && issue.live?.startedAt));
++  const liveStage = issue.live?.stage;
++  const reviewingNow = liveStage === "review";
++  const testingNow = liveStage === "testing";
++  const repairingNow = liveStage === "repair";
++  const codingNow = liveStage === "execute" || liveStage === "starting";
++  const nowMs = useNowSecond(
++    Boolean((testingNow || reviewingNow || repairingNow || codingNow) && issue.live?.startedAt),
++  );
 +  const liveElapsed = formatElapsed(issue.live?.startedAt, nowMs);
 +  const reviewActor = shortActor(
 +    reviewingNow ? issue.live?.actor : (reviewReport?.model ?? approved?.model),
@@ -3025,6 +3030,7 @@ new file mode 100644
 +
 +  const latestCheck = issue.reports.toReversed().find((r) => r.skill === "check" || r.skill === "scope");
 +  const state = outcome(issue);
++  const isApproved = Boolean(approved || state === "applied" || state === "ready");
 +  const blocked =
 +    state === "blocked" || state === "apply-blocked" || state === "failed" || issue.workStatus === "blocked";
 +  const blockDetail =
@@ -3033,56 +3039,74 @@ new file mode 100644
 +  const verdict = reviewingNow
 +    ? {
 +        tone: "info" as const,
-+        label: gt`Review in progress`,
++        label: gt`Reviewing`,
 +        actor: reviewActor,
 +        elapsed: liveElapsed,
 +        detail:
 +          issue.live?.detail ||
-+          gt`Checking the patch independently against the acceptance criteria.`,
++          gt`Independently checking the patch against the acceptance criteria.`,
 +      }
 +    : testingNow
 +      ? {
 +          tone: "info" as const,
-+          label: gt`Running test suite`,
++          label: gt`Running checks`,
 +          actor: shortActor(issue.live?.actor) ?? ("stoke" as const),
 +          elapsed: liveElapsed,
 +          detail:
 +            issue.live?.detail ||
-+            gt`Running the project checks in an isolated checkout before sending the patch to review.`,
++            gt`Running the isolated test suite before sending the patch to review.`,
 +        }
-+      : approved || state === "applied" || state === "ready"
++      : repairingNow
 +        ? {
-+            tone: "success" as const,
-+            label: gt`Approved`,
-+            actor: reviewActor,
-+            elapsed: null,
-+            detail:
-+              issue.brief?.verification ||
-+              (reviewReport?.summary.split(/\s+Verified\s+1:/i)[0]?.trim() || undefined),
++            tone: "warning" as const,
++            label: gt`Repairing after review`,
++            actor: shortActor(issue.live?.actor),
++            elapsed: liveElapsed,
++            detail: rejection
++              ? rejection.summary.replace(/^Independent review rejected the fix:\s*/i, "")
++              : gt`Addressing feedback from the previous check or review.`,
 +          }
-+        : rejection
++        : codingNow
 +          ? {
-+              tone: "warning" as const,
-+              label: gt`Changes requested`,
-+              actor: reviewActor,
-+              elapsed: null,
-+              detail: rejection.summary.replace(/^Independent review rejected the fix:\s*/i, ""),
++              tone: "neutral" as const,
++              label: gt`Waiting on implementation`,
++              actor: shortActor(issue.live?.actor),
++              elapsed: liveElapsed,
++              detail: gt`Review starts once implementation and local tests finish.`,
 +            }
-+          : blocked
++          : isApproved
 +            ? {
-+                tone: "warning" as const,
-+                label: gt`Blocked`,
-+                actor: shortActor(latestCheck?.model) ?? ("stoke" as const),
++                tone: "success" as const,
++                label: gt`Approved`,
++                actor: reviewActor,
 +                elapsed: null,
-+                detail: blockDetail,
++                detail:
++                  issue.brief?.verification ||
++                  (reviewReport?.summary.split(/\s+Verified\s+1:/i)[0]?.trim() || undefined),
 +              }
-+            : {
-+                tone: "neutral" as const,
-+                label: gt`Pending review`,
-+                actor: undefined,
-+                elapsed: null,
-+                detail: undefined,
-+              };
++            : rejection
++              ? {
++                  tone: "warning" as const,
++                  label: gt`Changes requested`,
++                  actor: reviewActor,
++                  elapsed: null,
++                  detail: rejection.summary.replace(/^Independent review rejected the fix:\s*/i, ""),
++                }
++              : blocked
++                ? {
++                    tone: "warning" as const,
++                    label: gt`Blocked`,
++                    actor: shortActor(latestCheck?.model) ?? ("stoke" as const),
++                    elapsed: null,
++                    detail: blockDetail,
++                  }
++                : {
++                    tone: "neutral" as const,
++                    label: gt`Pending review`,
++                    actor: undefined,
++                    elapsed: null,
++                    detail: undefined,
++                  };
 +
 +  return (
 +    <div className="min-w-0 max-w-3xl space-y-5">
@@ -3121,13 +3145,13 @@ new file mode 100644
 +        )}
 +      </div>
 +
-+      <AcceptanceCriteria issue={issue} rich />
++      <AcceptanceCriteria issue={issue} rich verified={isApproved} />
 +
 +      {issue.reports.length > 0 && (
 +        <details className="group/raw border-t border-border/60 pt-3">
 +          <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
 +            <ChevronRightIcon aria-hidden className="size-3.5 group-open/raw:rotate-90" />
-+            <T>Raw check &amp; review log</T>
++            <T>Activity log</T>
 +            <span className="font-mono text-2xs tabular-nums">{issue.reports.length}</span>
 +          </summary>
 +          <div className="mt-2">
