@@ -474,7 +474,7 @@ diff --git a/apps/web/src/projectExtensions/stoke/Board.tsx b/apps/web/src/proje
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/Board.tsx
-@@ -0,0 +1,1370 @@
+@@ -0,0 +1,1378 @@
 +import { T, useGT, useMessages } from "gt-react";
 +import {
 +  ArrowUpIcon,
@@ -483,11 +483,15 @@ new file mode 100644
 +  CheckIcon,
 +  ChevronRightIcon,
 +  CircleAlertIcon,
++  FileDiffIcon,
++  FileTextIcon,
 +  ImageIcon,
 +  Maximize2Icon,
++  MessagesSquareIcon,
 +  MinusIcon,
 +  PlayIcon,
 +  PlusIcon,
++  ShieldCheckIcon,
 +  Undo2Icon,
 +} from "lucide-react";
 +import { useEffect, useState, type ComponentType, type ReactNode } from "react";
@@ -1731,6 +1735,7 @@ new file mode 100644
 +                      : "border-transparent text-muted-foreground hover:text-foreground",
 +                  )}
 +                >
++                  <MessagesSquareIcon aria-hidden className="size-3.5 shrink-0" />
 +                  <T>Implementer</T>
 +                </button>
 +              )}
@@ -1746,6 +1751,7 @@ new file mode 100644
 +                      : "border-transparent text-muted-foreground hover:text-foreground",
 +                  )}
 +                >
++                  <ShieldCheckIcon aria-hidden className="size-3.5 shrink-0" />
 +                  <T>Review</T>
 +                </button>
 +              )}
@@ -1761,6 +1767,7 @@ new file mode 100644
 +                      : "border-transparent text-muted-foreground hover:text-foreground",
 +                  )}
 +                >
++                  <FileDiffIcon aria-hidden className="size-3.5 shrink-0" />
 +                  <T>Diff</T>
 +                </button>
 +              )}
@@ -1775,6 +1782,7 @@ new file mode 100644
 +                    : "border-transparent text-muted-foreground hover:text-foreground",
 +                )}
 +              >
++                <FileTextIcon aria-hidden className="size-3.5 shrink-0" />
 +                <T>Overview</T>
 +              </button>
 +              {(currentElapsed || (activeTab === "implementer" && current.threadId)) && (
