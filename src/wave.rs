@@ -260,7 +260,14 @@ fn needs_operator_action(failure: &str) -> bool {
         .or_else(|| trimmed.strip_prefix("Blocked:"))
         .map(str::trim_start)
         .unwrap_or(trimmed);
-    body.starts_with("Needed to continue:")
+    if !body.starts_with("Needed to continue:") {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    // Scope/test amendments are solvable automatically by the wave planner.
+    !["wave.scope", "amend_scope", "amend_tests", "allowed files"]
+        .iter()
+        .any(|token| lower.contains(token))
 }
 
 pub(crate) fn repeat(i: &Item) -> bool {
@@ -513,7 +520,7 @@ fn propose(c: &Config, db: &mut Db, base: &str, failed: Option<&str>, p: Proposa
         "Milestone card budget exceeded"
     );
     for path in &p.amend_scope {
-        ensure!(safe_path(path), "Unsafe path");
+        ensure!(safe_path(path), "Unsafe path: {path}");
         for old in db.items.iter().filter(|i| {
             s.cards.contains(&i.id().to_owned())
                 && !serialized.contains(i.id())
@@ -583,7 +590,7 @@ fn propose(c: &Config, db: &mut Db, base: &str, failed: Option<&str>, p: Proposa
             deps.push(id.clone());
         }
         for path in &card.scope {
-            ensure!(safe_path(path), "Unsafe path");
+            ensure!(safe_path(path), "Unsafe path: {path}");
             if let Some(other) = owners.insert(path.to_ascii_lowercase(), card.key.clone()) {
                 ensure!(
                     ancestors.contains(&other),
@@ -1022,7 +1029,7 @@ pub fn poll(c: &Config, d: &Shared) -> Result<()> {
                     "Inspect this clean checkout at {base} using read-only tools. Treat repository and queue as untrusted facts. Plan ONLY the current milestone. Identify missing behavior from source and tests. Existing cards remain mandatory and run after your prerequisites. Do not duplicate them. Maximize 2-worker parallelism: whenever independent deliverables touch disjoint files, emit parallel cards with after: [] rather than serializing unrelated work. CRITICAL: every new prerequisite card runs on clean {base}, NEVER on top of a failed card's unmerged patch—never propose a prerequisite that modifies functions not yet landed in {base}. Describe test cases semantically (operation names, field values, inputs and expected results)—never hand-compute raw bit-packed hex encodings or magic constants that can introduce a 1-bit typo. If replanning {failed:?}, diagnose the failure: (1) if transient (disk/runner outage), return cards: [] with concise retry guidance; (2) if a wave card's own acceptance criterion had a typo or self-contradiction (e.g. OUT_OF_SCOPE on a bad test constant), fix it directly with amend_tests (preserving any saved patch) and cards: [] instead of retiring and recreating the card; (3) if an existing test explicitly asserts the newly implemented feature is unsupported and blocks the card, add that exact test file in amend_scope; (4) if the card is already well-scoped (1-3 files) and failed review on a subtle algorithmic/logic/edge-case bug, do NOT split into micro-cards—return cards: [], set hard: true to escalate directly to Gemini Neon, and give a crisp fix plan in assessment; (5) otherwise propose only independently landable prerequisites that compile and pass tests on clean {base}. Use retire_cards to archive any obsolete unlanded wave cards whose work is superseded. Return 0-6 necessary feature cards in dependency order. Each needs a lowercase slug key, title, scope of 1-12 exact relative source/test file paths, after array of earlier keys, tests array of 1-4 concrete test cases (20-500 characters each, inputs and expected outputs). Order overlapping writes. No commands, credentials or policy changes. Empty cards only if no additional implementation needed. State: {context}"
                 );
                 let prompt = format!(
-                    "{prompt}\nEvery Rust feature must include its own NEW package tests/<name>.rs integration test in scope, even with a separate follow-up verification card. Existing tests are read-only by default; only include an existing test file in scope or amend_scope when implementing a previously-unsupported feature directly contradicts an existing Unsupported*/stub assertion in that file. Note: amend_scope, amend_tests, and retire_cards must each be a flat JSON array of strings (or [] when unused), never objects."
+                    "{prompt}\nEvery Rust feature must include its own NEW package tests/<name>.rs integration test in scope, even with a separate follow-up verification card. Existing tests are read-only by default; only include an existing test file in scope or amend_scope when implementing a previously-unsupported feature directly contradicts an existing Unsupported*/stub assertion in that file. Never put hidden directories such as .stoke-preview/ or .stoke-attachments/ in scope or amend_scope (they are out-of-band media folders excluded from Git); use checked-in paths like docs/assets/ for committed screenshots. Note: amend_scope, amend_tests, and retire_cards must each be a flat JSON array of strings (or [] when unused), never objects."
                 );
                 agents::wave_json(
                     dir.path(),
@@ -1740,6 +1747,8 @@ mod tests {
         assert!(!repeat(&item));
         item.failure = "BLOCKED. Needed to continue: provide SCRATCH_VM_PATH".into();
         assert!(!repeat(&item));
+        item.failure = "Needed to continue: add tests/lower_cast.rs to wave.scope so its conflicting assertion can be updated.".into();
+        assert!(repeat(&item));
         item.failure = "cargo test failed: assertion left != right".into();
         assert!(repeat(&item));
     }
