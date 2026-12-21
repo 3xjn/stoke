@@ -1,0 +1,35 @@
+{
+  "project": "org/example-app",
+  "outcome": "Ship a reliable, well-tested CLI and runtime with deterministic integration tests and measured performance.",
+  "astra_calls": 0,
+  "neon_calls": 4,
+  "milestones": [
+    {
+      "outcome": "Core library handles valid and malformed inputs deterministically.",
+      "proof": "Unit and property tests verify deterministic behavior across edge cases and reject malformed inputs cleanly.",
+      "existing": [
+        "report-existing-01"
+      ]
+    },
+    {
+      "outcome": "Parser and validator support the full configuration schema with clear diagnostics.",
+      "proof": "Integration tests cover valid schemas, nested types, and actionable error messages for invalid syntax.",
+      "existing": []
+    },
+    {
+      "outcome": "Runtime executes workloads cleanly with isolated resource management.",
+      "proof": "Automated runtime tests verify lifecycle cleanup, concurrency safety, and error propagation.",
+      "existing": []
+    },
+    {
+      "outcome": "End-to-end CLI workflow builds and verifies realistic project fixtures.",
+      "proof": "End-to-end tests invoke the compiled CLI against fixture workspaces and assert exit codes and artifacts.",
+      "existing": []
+    },
+    {
+      "outcome": "Benchmarks measure hot-path throughput and regression budgets.",
+      "proof": "Reproducible benchmark runs report median and p95 latency across scaling workloads without regressions.",
+      "existing": []
+    }
+  ]
+}

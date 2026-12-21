@@ -474,24 +474,26 @@ diff --git a/apps/web/src/projectExtensions/stoke/Board.tsx b/apps/web/src/proje
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/Board.tsx
-@@ -0,0 +1,1098 @@
+@@ -0,0 +1,1370 @@
 +import { T, useGT, useMessages } from "gt-react";
 +import {
 +  ArrowUpIcon,
++  ArrowUpRightIcon,
 +  BotIcon,
 +  CheckIcon,
-+  ChevronDownIcon,
++  ChevronRightIcon,
++  CircleAlertIcon,
 +  ImageIcon,
 +  Maximize2Icon,
-+  MessagesSquareIcon,
++  MinusIcon,
 +  PlayIcon,
 +  PlusIcon,
 +  Undo2Icon,
 +} from "lucide-react";
-+import { useEffect, useState, type ComponentType } from "react";
++import { useEffect, useState, type ComponentType, type ReactNode } from "react";
 +import { ExpandedImageDialog } from "~/components/chat/ExpandedImageDialog";
 +import { ProjectFavicon } from "~/components/ProjectFavicon";
-+import { Badge } from "~/components/ui/badge";
++import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 +import { Button } from "~/components/ui/button";
 +import {
 +  Dialog,
@@ -506,35 +508,37 @@ new file mode 100644
 +import { Menu, MenuItem, MenuPopup, MenuTrigger } from "~/components/ui/menu";
 +import { Spinner } from "~/components/ui/spinner";
 +import { Textarea } from "~/components/ui/textarea";
++import { useOpenPrLink } from "~/lib/openPullRequestLink";
 +import { cn } from "~/lib/utils";
 +import { useEnvironmentQuery } from "~/state/query";
 +import {
 +  activityAtom,
++  commitIds,
 +  issueAttachments,
 +  issueTitle,
 +  mediaUrl,
++  outcome,
 +  type CardAttachment,
 +  type Issue,
-+  type LiveProgress,
 +} from "./history";
 +import type { InboxIssue } from "./StokeInbox";
 +
 +type Source = Pick<InboxIssue, "projectName" | "feed" | "project">;
 +type Stage = NonNullable<Issue["boardStage"]>;
++export type InspectorTab = "implementer" | "reviewer" | "diff" | "overview";
++
 +type Props = {
 +  sources: Source[];
 +  issues: InboxIssue[];
 +  filtered: boolean;
 +  refresh: () => void;
-+  activeThreadId?: string | null | undefined;
-+  onOpenThread?: ((threadId: string) => void) | undefined;
 +  Status: ComponentType<{ issue: Issue }>;
-+  Details: ComponentType<{
-+    issue: InboxIssue;
-+    compact?: boolean;
-+    onOpenThread?: (() => void) | undefined;
-+    onDismissed?: (() => void) | undefined;
-+  }>;
++  onOpenThread: (threadId: string) => void;
++  renderImplementer: (issue: InboxIssue, onClose: () => void) => ReactNode;
++  renderReviewer: (issue: InboxIssue) => ReactNode;
++  renderDiff: (issue: InboxIssue) => ReactNode;
++  renderOverview: (issue: InboxIssue) => ReactNode;
++  renderTransferActions: (issue: InboxIssue) => ReactNode;
 +};
 +type Action = "add" | "complete" | "start" | "reopen";
 +
@@ -673,6 +677,7 @@ new file mode 100644
 +      return <T>Checking</T>;
 +    case "investigating benchmark":
 +      return <T>Diagnosing</T>;
++    case "planning":
 +    case "schedule":
 +      return <T>Planning</T>;
 +    case "starting":
@@ -680,85 +685,6 @@ new file mode 100644
 +    default:
 +      return <T>Working</T>;
 +  }
-+}
-+
-+function LiveStepTracker({
-+  live,
-+  nowMs,
-+  variant,
-+}: {
-+  live: LiveProgress;
-+  nowMs: number;
-+  variant: "card" | "detail";
-+}) {
-+  const gt = useGT();
-+  const step = liveStageStep(live.stage);
-+  const actor = shortActor(live.actor);
-+  const elapsed = formatElapsed(live.startedAt, nowMs);
-+  const steps = [gt`Code`, gt`Test`, gt`Review`, gt`Merge`] as const;
-+
-+  const content = (
-+    <>
-+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs leading-4">
-+        <span className="flex min-w-0 items-center gap-1.5 truncate">
-+          <span
-+            aria-hidden
-+            className="size-1.5 shrink-0 rounded-full bg-info motion-safe:animate-pulse"
-+          />
-+          {actor && (
-+            <>
-+              <span className="font-medium text-foreground">
-+                <ActorName actor={actor} />
-+              </span>
-+              <span aria-hidden className="text-muted-foreground/60">
-+                ·
-+              </span>
-+            </>
-+          )}
-+          <span className="truncate text-muted-foreground">
-+            <LiveStageVerb stage={live.stage} />
-+          </span>
-+        </span>
-+        <span className="flex shrink-0 items-center gap-2 text-2xs text-muted-foreground tabular-nums">
-+          <span>{`${step + 1}/4`}</span>
-+          {elapsed && <span className="font-mono">{elapsed}</span>}
-+        </span>
-+      </div>
-+      <div className="grid grid-cols-4 gap-1.5">
-+        {steps.map((label, idx) => (
-+          <div key={label} className="space-y-1">
-+            <div
-+              className={cn(
-+                "h-1.5 rounded-full transition-colors",
-+                idx < step
-+                  ? "bg-success/80"
-+                  : idx === step
-+                    ? "bg-info motion-safe:animate-pulse"
-+                    : "bg-muted",
-+              )}
-+            />
-+            <span
-+              className={cn(
-+                "block text-3xs leading-none",
-+                idx === step
-+                  ? "font-medium text-foreground"
-+                  : idx < step
-+                    ? "text-success-foreground"
-+                    : "text-muted-foreground",
-+              )}
-+            >
-+              {label}
-+            </span>
-+          </div>
-+        ))}
-+      </div>
-+    </>
-+  );
-+
-+  if (variant === "card") {
-+    return <div className="space-y-2 pt-1">{content}</div>;
-+  }
-+  return <div className="space-y-2 rounded-lg border bg-muted/20 p-3">{content}</div>;
 +}
 +
 +function isVideoAttachment(attachment: CardAttachment) {
@@ -943,13 +869,24 @@ new file mode 100644
 +  );
 +}
 +
-+function RoadmapProgress({ source, showProject }: { source: Source; showProject: boolean }) {
++function RoadmapProgress({
++  source,
++  showProject,
++  nowMs,
++}: {
++  source: Source;
++  showProject: boolean;
++  nowMs: number;
++}) {
 +  const gt = useGT();
 +  const { data } = useEnvironmentQuery(activityAtom(source.feed.port), useMessages());
 +  const [focusedIndex, setFocusedIndex] = useState<number>();
 +  const roadmap = data?.roadmap;
 +  if (!roadmap || !roadmap.milestones.length) return null;
 +
++  const waveTask = data?.active.find((task) => task.id === "wave");
++  const waveActor = shortActor(waveTask?.actor || waveTask?.model);
++  const waveElapsed = formatElapsed(waveTask?.startedAt, nowMs);
 +  const active =
 +    roadmap.milestones.find((milestone) => milestone.status === "active") ??
 +    roadmap.milestones.at(-1);
@@ -958,10 +895,10 @@ new file mode 100644
 +  const completedCount = roadmap.milestones.filter((m) => m.status === "done").length;
 +
 +  return (
-+    <div className="space-y-2.5 rounded-xl border bg-muted/20 p-3">
-+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
++    <div className="space-y-1.5 border-b border-border/60 pb-3.5">
++      <div className="flex items-center gap-2">
 +        {showProject && <ProjectLabel source={source} />}
-+        <span className="text-xs font-medium text-foreground">
++        <span className="min-w-0 truncate text-xs font-medium text-foreground">
 +          {roadmap.done ? (
 +            <T>Roadmap complete</T>
 +          ) : (
@@ -969,92 +906,107 @@ new file mode 100644
 +          )}
 +        </span>
 +        {active && !roadmap.done && (
-+          <span className="text-xs text-muted-foreground tabular-nums">
++          <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
 +            {active.total > 0
-+              ? gt`${active.landed}/${active.total} cards landed`
++              ? `${active.landed}/${active.total}`
 +              : roadmap.planned
-+                ? gt`Verifying integration`
-+                : gt`Planning milestone`}
++                ? gt`Verifying`
++                : gt`Planning`}
 +          </span>
 +        )}
-+        <div className="ms-auto flex items-center gap-2">
++        <div className="ms-auto flex shrink-0 items-center gap-2.5 text-2xs text-muted-foreground tabular-nums">
 +          {Boolean(roadmap.neonBudget) && (
-+            <Badge variant="outline" size="sm">
-+              <BotIcon />
++            <span className="inline-flex items-center gap-1">
++              <BotIcon aria-hidden className="size-3" />
 +              {gt`Neon ${roadmap.neonUsed ?? 0}/${roadmap.neonBudget}`}
-+            </Badge>
++            </span>
 +          )}
-+          <span className="text-xs text-muted-foreground tabular-nums">
-+            {gt`${completedCount}/${roadmap.total} done`}
-+          </span>
++          <span>{`${completedCount}/${roadmap.total}`}</span>
 +        </div>
 +      </div>
-+      <div className="flex items-center gap-1" aria-hidden>
++      <div className="flex items-center gap-1" role="group" aria-label={gt`Milestones`}>
 +        {roadmap.milestones.map((milestone) => {
++          const isFocused = focused?.index === milestone.index;
 +          const fill =
 +            milestone.status === "done"
 +              ? 100
 +              : milestone.status === "active"
 +                ? milestone.total > 0
-+                  ? Math.max(10, Math.round((milestone.landed / milestone.total) * 100))
-+                  : 12
++                  ? Math.max(12, Math.round((milestone.landed / milestone.total) * 100))
++                  : 14
 +                : 0;
-+          return (
-+            <div
-+              key={milestone.index}
-+              className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted"
-+            >
-+              <div
-+                className={cn(
-+                  "h-full rounded-full transition-all",
-+                  milestone.status === "done" ? "bg-success" : "bg-info",
-+                )}
-+                style={{ width: `${fill}%` }}
-+              />
-+            </div>
-+          );
-+        })}
-+      </div>
-+      <div className="flex flex-wrap items-center gap-1.5">
-+        {roadmap.milestones.map((milestone) => {
-+          const isFocused = focused?.index === milestone.index;
 +          return (
 +            <button
 +              key={milestone.index}
 +              type="button"
 +              aria-pressed={isFocused}
++              aria-label={gt`Milestone ${milestone.index}: ${milestone.outcome}`}
 +              onClick={() =>
 +                setFocusedIndex((prev) => (prev === milestone.index ? undefined : milestone.index))
 +              }
-+              className={cn(
-+                "inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-2xs leading-4 transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-+                milestone.status === "done"
-+                  ? "border-success/30 bg-success/10 text-success-foreground"
-+                  : milestone.status === "active"
-+                    ? "border-info/40 bg-info/15 font-medium text-foreground"
-+                    : "border-border/60 bg-background/50 text-muted-foreground hover:text-foreground",
-+                isFocused && "ring-1 ring-inset ring-foreground/40",
-+              )}
++              className="group flex flex-1 cursor-pointer items-center rounded-sm py-1.5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
 +            >
-+              {milestone.status === "done" && <CheckIcon className="size-3" />}
-+              <span className="tabular-nums">{`M${milestone.index}`}</span>
-+              {milestone.status === "active" && milestone.total > 0 && (
-+                <span className="text-muted-foreground tabular-nums">
-+                  {`${milestone.landed}/${milestone.total}`}
-+                </span>
-+              )}
++              <span
++                className={cn(
++                  "block h-1 w-full overflow-hidden rounded-full bg-foreground/10 transition-all",
++                  isFocused && "h-1.5",
++                  !isFocused && "group-hover:bg-foreground/18",
++                )}
++              >
++                <span
++                  className={cn(
++                    "block h-full rounded-full transition-all",
++                    milestone.status === "done" ? "bg-success" : "bg-info",
++                  )}
++                  style={{ width: `${fill}%` }}
++                />
++              </span>
 +            </button>
 +          );
 +        })}
 +      </div>
 +      {focused && (
-+        <p className="text-xs leading-5 text-muted-foreground wrap-anywhere">
-+          <span className="me-1.5 font-medium text-foreground tabular-nums">{`M${focused.index}`}</span>
-+          {focused.outcome}
++        <p className="line-clamp-2 text-2xs leading-4 text-muted-foreground wrap-anywhere">
++          <span className="font-mono text-foreground/80 tabular-nums">{`M${focused.index}`}</span>
++          <span aria-hidden className="mx-1.5 text-muted-foreground/50">
++            ·
++          </span>
++          <span>{focused.outcome}</span>
 +        </p>
 +      )}
++      {waveTask && (
++        <div className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-card/50 px-2.5 py-1.5 text-2xs">
++          <span className="flex min-w-0 items-center gap-1.5 truncate text-muted-foreground">
++            {waveActor && (
++              <span className="font-medium text-foreground">
++                <ActorName actor={waveActor} />
++              </span>
++            )}
++            <span className="truncate">
++              {waveActor ? "· " : ""}
++              {waveTask.title}
++            </span>
++          </span>
++          {waveElapsed && (
++            <span className="shrink-0 font-mono text-muted-foreground tabular-nums">
++              {waveElapsed}
++            </span>
++          )}
++        </div>
++      )}
 +      {roadmap.problem && (
-+        <p className="text-xs leading-5 text-warning-foreground wrap-anywhere">{roadmap.problem}</p>
++        <details className="group/problem rounded-md bg-warning-surface px-2.5 py-2 text-2xs leading-4 text-warning-foreground">
++          <summary className="flex cursor-pointer list-none items-start gap-1.5">
++            <CircleAlertIcon aria-hidden className="mt-0.5 size-3 shrink-0" />
++            <span className="line-clamp-2 min-w-0 flex-1 wrap-anywhere group-open/problem:line-clamp-none">
++              {roadmap.problem}
++            </span>
++            <ChevronRightIcon
++              aria-hidden
++              className="mt-0.5 size-3 shrink-0 opacity-70 transition-transform group-open/problem:rotate-90"
++            />
++          </summary>
++        </details>
 +      )}
 +    </div>
 +  );
@@ -1078,11 +1030,13 @@ new file mode 100644
 +  card,
 +  close,
 +  refresh,
++  inline = false,
 +}: {
 +  source: Source;
 +  card?: InboxIssue;
-+  close: () => void;
++  close?: () => void;
 +  refresh: () => void;
++  inline?: boolean;
 +}) {
 +  const gt = useGT();
 +  const { port, repository } = source.feed;
@@ -1127,7 +1081,7 @@ new file mode 100644
 +        "id" in result &&
 +        typeof result.id === "string"
 +      ) {
-+        close();
++        close?.();
 +      } else {
 +        setError(
 +          result &&
@@ -1145,6 +1099,43 @@ new file mode 100644
 +      refresh();
 +      setBusy(undefined);
 +    }
++  }
++
++  if (inline && card) {
++    return (
++      <>
++        {card.backlog ? (
++          <>
++            {!card.priority && !card.waitingFor?.length && (
++              <Button size="compact" disabled={disabled} onClick={() => void update("start")}>
++                {busy === "start" ? <Spinner /> : <ArrowUpIcon />}
++                <T>Run next</T>
++              </Button>
++            )}
++            <Button
++              size="compact"
++              variant="outline"
++              disabled={disabled}
++              onClick={() => void update("complete")}
++            >
++              {busy === "complete" ? <Spinner /> : <CheckIcon />}
++              <T>Mark done</T>
++            </Button>
++          </>
++        ) : (
++          <Button
++            size="compact"
++            variant="outline"
++            disabled={disabled}
++            onClick={() => void update("reopen")}
++          >
++            {busy ? <Spinner /> : <Undo2Icon />}
++            <T>Return to backlog</T>
++          </Button>
++        )}
++        {error && <span className="text-xs text-warning-foreground">{error}</span>}
++      </>
++    );
 +  }
 +
 +  return (
@@ -1199,62 +1190,83 @@ new file mode 100644
 +        </p>
 +      ) : null}
 +      <DialogFooter>
-+        {!card ? (
-+          <>
-+            <Button variant="outline" disabled={!!busy} onClick={close}>
-+              <T>Cancel</T>
-+            </Button>
-+            <Button type="submit" form="stoke-new-card" disabled={disabled || !title.trim()}>
-+              {busy && <Spinner />}
-+              <T>Add to backlog</T>
-+            </Button>
-+          </>
-+        ) : card.backlog ? (
-+          <>
-+            <Button variant="outline" disabled={disabled} onClick={() => update("complete")}>
-+              {busy === "complete" ? <Spinner /> : <CheckIcon />}
-+              <T>Mark done</T>
-+            </Button>
-+            {!card.priority && !card.waitingFor?.length && (
-+              <Button disabled={disabled} onClick={() => update("start")}>
-+                {busy === "start" ? <Spinner /> : <ArrowUpIcon />}
-+                <T>Run next</T>
-+              </Button>
-+            )}
-+          </>
-+        ) : (
-+          <Button disabled={disabled} onClick={() => update("reopen")}>
-+            {busy && <Spinner />}
-+            <Undo2Icon />
-+            <T>Return to backlog</T>
-+          </Button>
-+        )}
++        <Button variant="outline" disabled={!!busy} onClick={close}>
++          <T>Cancel</T>
++        </Button>
++        <Button type="submit" form="stoke-new-card" disabled={disabled || !title.trim()}>
++          {busy && <Spinner />}
++          <T>Add card</T>
++        </Button>
 +      </DialogFooter>
 +    </>
 +  );
 +}
 +
-+const INITIAL_DONE_LIMIT = 12;
++const INITIAL_UP_NEXT_LIMIT = 6;
++const INITIAL_DONE_LIMIT = 20;
++
++function prNumberOf(issue: Issue) {
++  const url = issue.pullRequest?.url;
++  return url ? /^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/([1-9]\d*)$/.exec(url)?.[1] : undefined;
++}
++
++function completedWithChecks(card: Issue) {
++  const state = outcome(card);
++  return state !== "dismissed" && state !== "archived" && state !== "no-speedup";
++}
++
++function StageTrack({
++  doneUntil,
++  activeIdx,
++}: {
++  doneUntil: number;
++  activeIdx: number;
++}) {
++  return (
++    <span aria-hidden className="grid w-full grid-cols-4 gap-1">
++      {[0, 1, 2, 3].map((idx) => (
++        <span
++          key={idx}
++          className={cn(
++            "h-1 rounded-xs transition-colors",
++            idx < doneUntil
++              ? "bg-foreground/65"
++              : idx === activeIdx
++                ? "bg-info"
++                : "bg-foreground/12",
++          )}
++        />
++      ))}
++    </span>
++  );
++}
 +
 +export function Board({
 +  issues,
 +  sources,
 +  refresh,
 +  filtered,
-+  activeThreadId,
-+  onOpenThread,
 +  Status,
-+  Details,
++  onOpenThread,
++  renderImplementer,
++  renderReviewer,
++  renderDiff,
++  renderOverview,
++  renderTransferActions,
 +}: Props) {
 +  const gt = useGT();
++  const openPr = useOpenPrLink();
 +  const [create, setCreate] = useState<Source>();
-+  const [selected, setSelected] = useState<string>();
++  const [selectedKey, setSelectedKey] = useState<string>();
++  const [tabOverride, setTabOverride] = useState<{ key: string; tab: InspectorTab }>();
++  const [doneOpen, setDoneOpen] = useState(false);
 +  const [showAllDone, setShowAllDone] = useState(false);
-+  const hasLiveTimers = issues.some((card) => Boolean(card.live?.startedAt));
++  const [showAllUpNext, setShowAllUpNext] = useState(false);
++
++  const hasLiveTimers = issues.some((card) => Boolean(card.live?.startedAt)) || sources.length > 0;
 +  const nowMs = useNowSecond(hasLiveTimers);
 +  const key = (card: InboxIssue) => `${card.feed.port}:${card.id}`;
-+  const current = issues.find((card) => key(card) === selected);
-+  const showProjectOnQueue = sources.length > 1;
++  const showProject = sources.length > 1;
 +
 +  const attentionCards = issues.filter((card) => stageFor(card) === "review");
 +  const workingCards = issues.filter((card) => stageFor(card) === "working");
@@ -1266,318 +1278,578 @@ new file mode 100644
 +        rank(a) - rank(b) ||
 +        Date.parse(a.at) - Date.parse(b.at),
 +    );
++  const visibleBacklogCards =
++    showAllUpNext || filtered ? backlogCards : backlogCards.slice(0, INITIAL_UP_NEXT_LIMIT);
 +  const doneCards = issues.filter((card) => stageFor(card) === "done");
 +  const visibleDoneCards =
 +    showAllDone || filtered ? doneCards : doneCards.slice(0, INITIAL_DONE_LIMIT);
 +
-+  function close() {
-+    setCreate(undefined);
-+    setSelected(undefined);
++  const defaultSelected =
++    workingCards[0] ?? attentionCards[0] ?? backlogCards[0] ?? doneCards[0] ?? null;
++  const current =
++    (selectedKey ? issues.find((card) => key(card) === selectedKey) : undefined) ?? defaultSelected;
++  const currentKey = current ? key(current) : undefined;
++
++  const hasImplementer = Boolean(current?.threadId);
++  const hasReviewer = Boolean(
++    current && (current.reports.length > 0 || (current.acceptance?.length ?? 0) > 0),
++  );
++  const hasDiff = Boolean(
++    current && (current.transfer?.patch || commitIds(current).length > 0),
++  );
++
++  const currentNeedsInput = Boolean(
++    current && (current.waitingForInput || current.workStatus === "input"),
++  );
++  const defaultTab: InspectorTab = !current
++    ? "overview"
++    : stageFor(current) === "working" && hasImplementer
++      ? "implementer"
++      : stageFor(current) === "review" && currentNeedsInput && hasImplementer
++        ? "implementer"
++        : stageFor(current) === "review" && hasReviewer
++          ? "reviewer"
++          : "overview";
++
++  const requestedTab =
++    tabOverride && currentKey && tabOverride.key === currentKey ? tabOverride.tab : defaultTab;
++  const activeTab: InspectorTab =
++    (requestedTab === "implementer" && !hasImplementer) ||
++    (requestedTab === "reviewer" && !hasReviewer) ||
++    (requestedTab === "diff" && !hasDiff)
++      ? "overview"
++      : requestedTab;
++
++  function chooseTab(tab: InspectorTab) {
++    if (!currentKey) return;
++    setTabOverride({ key: currentKey, tab });
 +  }
 +
-+  function renderCard(card: InboxIssue, stage: Exclude<Stage, "backlog">) {
-+    const model = cardModel(card);
-+    const live = stage === "working" ? (card.live ?? null) : null;
-+    const attachments = issueAttachments(card);
-+    const blurb =
-+      !live && attachments.length === 0 ? (card.brief?.fix ?? card.measurement) : undefined;
-+    const statusNode = live ? null : !card.manualCard ? <Status issue={card} /> : null;
-+    const threadId = card.threadId;
-+    const isWatching = Boolean(threadId && activeThreadId === threadId);
-+    const hasFooter = Boolean(statusNode) || Boolean(threadId && onOpenThread);
-+    return (
-+      <div
-+        key={key(card)}
-+        className={cn(
-+          "group/card flex min-w-0 flex-col rounded-xl border bg-background transition-colors hover:border-foreground/30",
-+          isWatching && "border-info/70 ring-1 ring-inset ring-info/40",
-+        )}
-+      >
-+        <button
-+          type="button"
-+          aria-haspopup="dialog"
-+          onClick={() => setSelected(key(card))}
-+          className={cn(
-+            "block w-full min-w-0 cursor-pointer space-y-2 rounded-xl text-start focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-+            hasFooter ? "px-3.5 pt-3.5 pb-2" : "p-3.5",
-+          )}
-+        >
-+          <div className="flex items-center justify-between gap-2">
-+            <ProjectLabel source={card} />
-+            {!live && model && (
-+              <span
-+                className={cn(
-+                  "shrink-0 rounded-sm px-1.5 py-0.5 text-3xs leading-none font-medium",
-+                  model === "neon"
-+                    ? "bg-info/15 text-info-foreground"
-+                    : "bg-muted text-muted-foreground",
-+                )}
-+              >
-+                <ActorName actor={model} />
-+              </span>
-+            )}
-+          </div>
-+          <span className="block text-sm leading-5 font-medium wrap-anywhere">
-+            {cardTitle(card)}
-+          </span>
-+          {live && <LiveStepTracker live={live} nowMs={nowMs} variant="card" />}
-+          {attachments.length > 0 && (
-+            <CardAttachments
-+              port={card.feed.port}
-+              attachments={attachments}
-+              fallbackAlt={cardTitle(card)}
-+              variant="thumb"
-+            />
-+          )}
-+          {blurb && (
-+            <span className="line-clamp-2 block text-xs leading-4 text-muted-foreground wrap-anywhere">
-+              {blurb}
-+            </span>
-+          )}
-+        </button>
-+        {hasFooter && (
-+          <div className="mt-auto flex flex-wrap items-center gap-1.5 px-3.5 pb-3">
-+            {statusNode}
-+            {threadId && onOpenThread && (
-+              <Button
-+                size="xs"
-+                variant={isWatching ? "secondary" : "ghost"}
-+                aria-pressed={isWatching}
-+                className="ms-auto"
-+                onClick={() => onOpenThread(threadId)}
-+              >
-+                {stage === "working" && !isWatching && (
-+                  <span aria-hidden className="size-1.5 rounded-full bg-success" />
-+                )}
-+                <MessagesSquareIcon aria-hidden />
-+                {isWatching ? (
-+                  <T>Watching</T>
-+                ) : stage === "working" ? (
-+                  <T>Live</T>
-+                ) : (
-+                  <T>Thread</T>
-+                )}
-+              </Button>
-+            )}
-+          </div>
-+        )}
-+      </div>
-+    );
++  function selectCard(card: InboxIssue) {
++    setSelectedKey(key(card));
 +  }
++
++  const latestPrNumber = doneCards.map(prNumberOf).find(Boolean);
++  const currentPrUrl = current?.pullRequest?.url ?? undefined;
++  const currentPrNumber = current ? prNumberOf(current) : undefined;
++  const currentStage = current ? stageFor(current) : undefined;
++  const currentLive = current?.live ?? null;
++  const currentElapsed = formatElapsed(currentLive?.startedAt, nowMs);
++  const showBacklogActions = Boolean(
++    current && (current.backlog || (current.manualCard && currentStage === "done")),
++  );
++  const showHeaderStatus = Boolean(
++    current &&
++      !currentLive &&
++      (currentStage === "review" || (currentStage === "done" && !completedWithChecks(current))),
++  );
++
++  const addButton =
++    sources.length > 1 ? (
++      <Menu>
++        <MenuTrigger render={<Button size="xs" variant="ghost-muted" />}>
++          <PlusIcon />
++          <T>Add</T>
++        </MenuTrigger>
++        <MenuPopup align="end">
++          {sources.map((source) => (
++            <MenuItem key={source.feed.port} onClick={() => setCreate(source)}>
++              <ProjectLabel source={source} />
++            </MenuItem>
++          ))}
++        </MenuPopup>
++      </Menu>
++    ) : (
++      <Button
++        size="xs"
++        variant="ghost-muted"
++        disabled={!sources[0]}
++        onClick={() => setCreate(sources[0])}
++      >
++        <PlusIcon />
++        <T>Add</T>
++      </Button>
++    );
 +
 +  return (
-+    <section className="@container space-y-6">
-+      {sources.map((source) => (
-+        <RoadmapProgress key={source.feed.port} source={source} showProject={sources.length > 1} />
-+      ))}
-+      <div className="flex flex-wrap items-center gap-3">
-+        <p className="min-w-0 flex-[1_1_16rem] text-xs leading-5 text-muted-foreground">
-+          <T>
-+            Stoke picks up work automatically. Your cards and reports come before new scan results.
-+          </T>
-+        </p>
-+        {sources.length > 1 ? (
-+          <Menu>
-+            <MenuTrigger render={<Button size="sm" />}>
-+              <PlusIcon />
-+              <T>Add card</T>
-+              <ChevronDownIcon />
-+            </MenuTrigger>
-+            <MenuPopup align="end">
-+              {sources.map((source) => (
-+                <MenuItem key={source.feed.port} onClick={() => setCreate(source)}>
-+                  <ProjectLabel source={source} />
-+                  {sources.some((s) => s !== source && s.projectName === source.projectName) && (
-+                    <span className="max-w-48 truncate text-xs">{source.feed.root}</span>
-+                  )}
-+                </MenuItem>
-+              ))}
-+            </MenuPopup>
-+          </Menu>
-+        ) : (
-+          <Button size="sm" disabled={!sources[0]} onClick={() => setCreate(sources[0])}>
-+            <PlusIcon />
-+            <T>Add card</T>
-+          </Button>
-+        )}
-+      </div>
++    <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
++      {/* LEFT PANE: Calm T3-native mission deck */}
++      <aside className="scrollbar-gutter-both max-h-[44%] w-full shrink-0 overflow-y-auto border-b border-border bg-background px-4 py-3.5 lg:max-h-none lg:w-96 lg:border-r lg:border-b-0 xl:w-104">
++        <div className="space-y-4">
++          {sources.map((source) => (
++            <RoadmapProgress
++              key={source.feed.port}
++              source={source}
++              showProject={showProject}
++              nowMs={nowMs}
++            />
++          ))}
 +
-+      {filtered && issues.length === 0 ? (
-+        <p className="rounded-xl border border-dashed px-4 py-8 text-center text-xs text-muted-foreground">
-+          <T>No matching cards</T>
-+        </p>
-+      ) : (
-+        <div className="space-y-6">
-+          {attentionCards.length > 0 && (
-+            <section className="space-y-2.5">
-+              <h2 className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
-+                <span aria-hidden className="size-2 rounded-full bg-warning" />
-+                <T>Needs attention</T>
-+                <span className="tabular-nums">{attentionCards.length}</span>
-+              </h2>
-+              <div className="grid grid-cols-1 gap-3 @2xl:grid-cols-2">
-+                {attentionCards.map((card) => renderCard(card, "review"))}
-+              </div>
-+            </section>
-+          )}
-+
-+          {(!filtered || workingCards.length > 0) && (
-+            <section className="space-y-2.5">
-+              <h2 className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
-+                <span aria-hidden className="size-2 rounded-full bg-info" />
-+                <T>Running now</T>
-+                <span className="tabular-nums">{workingCards.length}</span>
-+              </h2>
-+              {workingCards.length > 0 ? (
-+                <div className="grid grid-cols-1 gap-3 @2xl:grid-cols-2">
-+                  {workingCards.map((card) => renderCard(card, "working"))}
-+                </div>
-+              ) : (
-+                <p className="rounded-xl border border-dashed px-4 py-4 text-center text-xs text-muted-foreground">
-+                  <T>Nothing running right now.</T>
-+                </p>
++          {filtered && issues.length === 0 ? (
++            <p className="py-10 text-center text-xs text-muted-foreground">
++              <T>No matching cards</T>
++            </p>
++          ) : (
++            <>
++              {attentionCards.length > 0 && (
++                <section className="space-y-1.5">
++                  <h2 className="flex items-center gap-1.5 px-0.5 text-xs font-medium text-muted-foreground">
++                    <CircleAlertIcon aria-hidden className="size-3.5 text-warning-foreground" />
++                    <span className="text-foreground">
++                      <T>Needs attention</T>
++                    </span>
++                    <span className="tabular-nums">{attentionCards.length}</span>
++                  </h2>
++                  <div className="space-y-2">
++                    {attentionCards.map((card) => {
++                      const isSelected = currentKey === key(card);
++                      return (
++                        <button
++                          key={key(card)}
++                          type="button"
++                          aria-current={isSelected ? "true" : undefined}
++                          onClick={() => selectCard(card)}
++                          className={cn(
++                            "flex w-full min-w-0 cursor-pointer flex-col gap-1.5 rounded-lg border px-3.5 py-3 text-start transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++                            isSelected
++                              ? "border-warning/70 bg-warning-surface text-foreground"
++                              : "border-warning/30 bg-warning-surface/50 hover:border-warning/50 hover:bg-warning-surface/80",
++                          )}
++                        >
++                          {showProject && <ProjectLabel source={card} />}
++                          <span className="line-clamp-2 text-sm leading-5 font-medium text-foreground wrap-anywhere">
++                            {cardTitle(card)}
++                          </span>
++                          <span className="text-xs font-medium text-warning-foreground">
++                            {card.waitingForInput || card.workStatus === "input" ? (
++                              <T>Waiting for input</T>
++                            ) : card.transfer?.status === "ready" ? (
++                              <T>Ready to apply</T>
++                            ) : (
++                              <T>Blocked</T>
++                            )}
++                          </span>
++                        </button>
++                      );
++                    })}
++                  </div>
++                </section>
 +              )}
-+            </section>
-+          )}
 +
-+          {backlogCards.length > 0 && (
-+            <section className="space-y-2.5">
-+              <h2 className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
-+                <span aria-hidden className="size-2 rounded-full bg-muted-foreground/60" />
-+                <T>Up next</T>
-+                <span className="tabular-nums">{backlogCards.length}</span>
-+              </h2>
-+              <div className="divide-y overflow-hidden rounded-xl border bg-background">
-+                {backlogCards.map((card, idx) => {
-+                  const model = cardModel(card);
-+                  return (
-+                    <button
-+                      key={key(card)}
-+                      type="button"
-+                      aria-haspopup="dialog"
-+                      onClick={() => setSelected(key(card))}
-+                      className="flex w-full min-w-0 cursor-pointer items-center gap-3 px-3.5 py-2.5 text-start transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++              {/* ROW 1: RUNNING */}
++              <section className="space-y-1.5">
++                <div className="flex items-center justify-between gap-2 px-0.5">
++                  <h2 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
++                    <span className="text-foreground">
++                      <T>Running</T>
++                    </span>
++                    <span className="tabular-nums">{workingCards.length}</span>
++                  </h2>
++                  {addButton}
++                </div>
++                {workingCards.length > 0 ? (
++                  <div className="space-y-2">
++                    {workingCards.map((card) => {
++                      const isSelected = currentKey === key(card);
++                      const live = card.live ?? null;
++                      const step = live ? liveStageStep(live.stage) : 0;
++                      const actor = shortActor(live?.actor);
++                      const elapsed = formatElapsed(live?.startedAt, nowMs);
++                      return (
++                        <button
++                          key={key(card)}
++                          type="button"
++                          aria-current={isSelected ? "true" : undefined}
++                          onClick={() => selectCard(card)}
++                          className={cn(
++                            "flex w-full min-w-0 cursor-pointer flex-col gap-2.5 rounded-lg border px-3.5 py-3 text-start transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++                            isSelected
++                              ? "border-foreground/25 bg-accent/70 text-foreground"
++                              : "border-border/70 bg-card/50 hover:border-border hover:bg-muted/35",
++                          )}
++                        >
++                          {showProject && <ProjectLabel source={card} />}
++                          <span className="line-clamp-2 text-sm leading-5 font-medium text-foreground wrap-anywhere">
++                            {cardTitle(card)}
++                          </span>
++                          <div className="flex items-center justify-between gap-2 text-xs leading-4">
++                            <span className="flex min-w-0 items-center gap-1.5 truncate text-muted-foreground">
++                              {actor && (
++                                <span className="font-medium text-foreground">
++                                  <ActorName actor={actor} />
++                                </span>
++                              )}
++                              {live && (
++                                <span className="truncate">
++                                  {actor ? "· " : ""}
++                                  <LiveStageVerb stage={live.stage} />
++                                </span>
++                              )}
++                            </span>
++                            {elapsed && (
++                              <span className="shrink-0 font-mono text-2xs text-muted-foreground tabular-nums">
++                                {elapsed}
++                              </span>
++                            )}
++                          </div>
++                          <StageTrack doneUntil={step} activeIdx={step} />
++                        </button>
++                      );
++                    })}
++                  </div>
++                ) : (
++                  <p className="rounded-lg border border-dashed border-border/70 px-3.5 py-3 text-xs text-muted-foreground">
++                    <T>Idle — waiting for the next task.</T>
++                  </p>
++                )}
++              </section>
++
++              {/* ROW 2: UP NEXT (clean 2-column grid) */}
++              {backlogCards.length > 0 && (
++                <section className="space-y-1.5">
++                  <h2 className="flex items-center gap-1.5 px-0.5 text-xs font-medium text-muted-foreground">
++                    <span className="text-foreground">
++                      <T>Up next</T>
++                    </span>
++                    <span className="tabular-nums">{backlogCards.length}</span>
++                  </h2>
++                  <div className="space-y-1.5">
++                    {visibleBacklogCards.map((card, idx) => {
++                      const isSelected = currentKey === key(card);
++                      const model = cardModel(card);
++                      return (
++                        <button
++                          key={key(card)}
++                          type="button"
++                          aria-current={isSelected ? "true" : undefined}
++                          onClick={() => selectCard(card)}
++                          className={cn(
++                            "flex w-full min-w-0 cursor-pointer flex-col gap-1.5 rounded-lg border px-3.5 py-2.5 text-start transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++                            isSelected
++                              ? "border-foreground/25 bg-accent/70 text-foreground"
++                              : "border-border/60 bg-background hover:border-border hover:bg-muted/30",
++                          )}
++                        >
++                          {showProject && <ProjectLabel source={card} />}
++                          <span className="line-clamp-2 text-sm leading-5 font-medium text-foreground wrap-anywhere">
++                            {cardTitle(card)}
++                          </span>
++                          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
++                            <span className="inline-flex min-w-0 items-center gap-1.5 truncate tabular-nums">
++                              {card.waitingFor?.length ? (
++                                gt`Waiting for ${card.waitingFor.length}`
++                              ) : card.priority ? (
++                                <span className="text-info-foreground">
++                                  <T>Prioritized</T>
++                                </span>
++                              ) : card.id.startsWith("scan-") ? (
++                                <T>Scan</T>
++                              ) : (
++                                <span className="font-mono text-2xs">{`#${idx + 1}`}</span>
++                              )}
++                            </span>
++                            {(model === "neon" || model === "astra") && (
++                              <span className="shrink-0 text-xs text-muted-foreground">
++                                <ActorName actor={model} />
++                              </span>
++                            )}
++                          </div>
++                        </button>
++                      );
++                    })}
++                  </div>
++                  {!filtered && backlogCards.length > INITIAL_UP_NEXT_LIMIT && (
++                    <Button
++                      size="xs"
++                      variant="ghost-muted"
++                      className="w-full"
++                      aria-expanded={showAllUpNext}
++                      onClick={() => setShowAllUpNext((all) => !all)}
 +                    >
-+                      <span className="w-5 shrink-0 font-mono text-2xs text-muted-foreground tabular-nums">
-+                        {card.waitingFor?.length ? "—" : `#${idx + 1}`}
-+                      </span>
-+                      {showProjectOnQueue && (
-+                        <ProjectFavicon
-+                          project={card.project}
-+                          fallbackProjects={card.project.fallbackProjects}
-+                          className="size-3.5 shrink-0"
-+                        />
++                      {showAllUpNext ? <T>Show fewer</T> : gt`Show all ${backlogCards.length}`}
++                    </Button>
++                  )}
++                </section>
++              )}
++
++              {/* COMPLETED ACCORDION */}
++              {doneCards.length > 0 && (
++                <section className="border-t border-border pt-2.5">
++                  <button
++                    type="button"
++                    aria-expanded={doneOpen || filtered}
++                    onClick={() => setDoneOpen((open) => !open)}
++                    className="flex w-full cursor-pointer items-center gap-2 rounded-md px-0.5 py-1.5 text-start text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++                  >
++                    <ChevronRightIcon
++                      aria-hidden
++                      className={cn(
++                        "size-3.5 shrink-0 transition-transform duration-150",
++                        (doneOpen || filtered) && "rotate-90",
 +                      )}
-+                      <span className="min-w-0 flex-1 truncate text-sm font-medium">
-+                        {cardTitle(card)}
++                    />
++                    <span className="text-foreground">
++                      <T>Completed</T>
++                    </span>
++                    <span className="tabular-nums">{doneCards.length}</span>
++                    {latestPrNumber && !doneOpen && !filtered && (
++                      <span className="ms-auto font-mono text-2xs text-muted-foreground tabular-nums">
++                        {gt`PR #${latestPrNumber}`}
 +                      </span>
-+                      <span className="flex shrink-0 items-center gap-1.5">
-+                        {card.waitingFor?.length ? (
-+                          <Status issue={card} />
-+                        ) : card.priority ? (
-+                          <Badge variant="info">
-+                            <T>Prioritized</T>
-+                          </Badge>
-+                        ) : card.id.startsWith("scan-") ? (
-+                          <Badge variant="secondary">
-+                            <T>Scan</T>
-+                          </Badge>
-+                        ) : null}
-+                        {model && (
-+                          <span
++                    )}
++                  </button>
++                  {(doneOpen || filtered) && (
++                    <div className="mt-1 space-y-0.5">
++                      {visibleDoneCards.map((card) => {
++                        const isSelected = currentKey === key(card);
++                        const pr = prNumberOf(card);
++                        const hasMedia = issueAttachments(card).length > 0;
++                        const state = outcome(card);
++                        const passed = completedWithChecks(card);
++                        return (
++                          <button
++                            key={key(card)}
++                            type="button"
++                            aria-current={isSelected ? "true" : undefined}
++                            onClick={() => selectCard(card)}
 +                            className={cn(
-+                              "rounded-sm px-1.5 py-0.5 text-3xs leading-none font-medium",
-+                              model === "neon"
-+                                ? "bg-info/15 text-info-foreground"
-+                                : "bg-muted text-muted-foreground",
++                              "flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md border-l-2 px-2 py-1.5 text-start text-xs transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++                              isSelected
++                                ? "border-l-primary bg-accent font-medium text-accent-foreground"
++                                : "border-l-transparent text-foreground/90 hover:bg-accent/55",
 +                            )}
 +                          >
-+                            <ActorName actor={model} />
-+                          </span>
-+                        )}
-+                      </span>
-+                    </button>
-+                  );
-+                })}
-+              </div>
-+            </section>
-+          )}
-+
-+          {doneCards.length > 0 && (
-+            <section className="space-y-2.5">
-+              <div className="flex items-center justify-between gap-2">
-+                <h2 className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
-+                  <span aria-hidden className="size-2 rounded-full bg-success" />
-+                  <T>Completed</T>
-+                  <span className="tabular-nums">{doneCards.length}</span>
-+                </h2>
-+                {!filtered && doneCards.length > INITIAL_DONE_LIMIT && (
-+                  <Button
-+                    size="xs"
-+                    variant="ghost"
-+                    onClick={() => setShowAllDone((all) => !all)}
-+                  >
-+                    {showAllDone ? <T>Show recent</T> : gt`Show all (${doneCards.length})`}
-+                  </Button>
-+                )}
-+              </div>
-+              <div className="grid grid-cols-1 gap-3 @lg:grid-cols-2 @min-[56rem]:grid-cols-3">
-+                {visibleDoneCards.map((card) => renderCard(card, "done"))}
-+              </div>
-+              {!filtered && !showAllDone && doneCards.length > INITIAL_DONE_LIMIT && (
-+                <div className="flex justify-center pt-1">
-+                  <Button size="sm" variant="outline" onClick={() => setShowAllDone(true)}>
-+                    {gt`Show all ${doneCards.length} completed cards`}
-+                  </Button>
-+                </div>
++                            {showProject ? (
++                              <ProjectFavicon
++                                project={card.project}
++                                fallbackProjects={card.project.fallbackProjects}
++                                className="size-3.5 shrink-0"
++                              />
++                            ) : passed ? (
++                              <CheckIcon
++                                aria-hidden
++                                className="size-3 shrink-0 text-success-foreground/80"
++                              />
++                            ) : (
++                              <MinusIcon
++                                aria-hidden
++                                className="size-3 shrink-0 text-muted-foreground/60"
++                              />
++                            )}
++                            <span className="min-w-0 flex-1 truncate">{cardTitle(card)}</span>
++                            {hasMedia && (
++                              <ImageIcon
++                                aria-hidden
++                                className="size-3 shrink-0 text-muted-foreground"
++                              />
++                            )}
++                            <span className="shrink-0 font-mono text-2xs text-muted-foreground tabular-nums">
++                              {pr
++                                ? `#${pr}`
++                                : state === "dismissed"
++                                  ? gt`Dismissed`
++                                  : state === "archived"
++                                    ? gt`Archived`
++                                    : state === "no-speedup"
++                                      ? gt`No gain`
++                                      : gt`Done`}
++                            </span>
++                          </button>
++                        );
++                      })}
++                      {!filtered && doneCards.length > INITIAL_DONE_LIMIT && (
++                        <div className="pt-1.5">
++                          <Button
++                            size="xs"
++                            variant="ghost-muted"
++                            className="w-full"
++                            aria-expanded={showAllDone}
++                            onClick={() => setShowAllDone((all) => !all)}
++                          >
++                            {showAllDone ? <T>Show fewer</T> : gt`Show all ${doneCards.length}`}
++                          </Button>
++                        </div>
++                      )}
++                    </div>
++                  )}
++                </section>
 +              )}
-+            </section>
++            </>
 +          )}
 +        </div>
-+      )}
-+      {(create || current) && (
++      </aside>
++
++      {/* RIGHT PANE: Full-height live Inspector (Implementer / Reviewer / Diff / Overview) */}
++      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
++        {current ? (
++          <>
++            <header className="shrink-0 px-5 pt-3.5 pb-1">
++              <div className="flex flex-wrap items-start justify-between gap-3">
++                <div className="min-w-0 flex-1 space-y-1">
++                  {(showProject || showHeaderStatus) && (
++                    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
++                      {showProject && <ProjectLabel source={current} />}
++                      {showHeaderStatus && <Status issue={current} />}
++                    </div>
++                  )}
++                  <h2 className="text-base leading-snug font-semibold text-foreground wrap-anywhere">
++                    {cardTitle(current)}
++                  </h2>
++                </div>
++                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
++                  {currentPrUrl && currentPrNumber && (
++                    <Button
++                      size="compact"
++                      variant="outline"
++                      onClick={(event) => openPr(event, currentPrUrl)}
++                    >
++                      <PullRequestGlyph.pullRequest />
++                      {gt`PR #${currentPrNumber}`}
++                    </Button>
++                  )}
++                  {renderTransferActions(current)}
++                  {showBacklogActions && (
++                    <CardActions source={current} card={current} refresh={refresh} inline />
++                  )}
++                </div>
++              </div>
++            </header>
++
++            <nav
++              aria-label={gt`Card views`}
++              className="flex h-9 shrink-0 items-center gap-5 border-b border-border px-5"
++            >
++              {hasImplementer && (
++                <button
++                  type="button"
++                  aria-current={activeTab === "implementer" ? "page" : undefined}
++                  onClick={() => chooseTab("implementer")}
++                  className={cn(
++                    "-mb-px inline-flex h-full cursor-pointer items-center gap-1.5 border-b-2 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++                    activeTab === "implementer"
++                      ? "border-foreground text-foreground"
++                      : "border-transparent text-muted-foreground hover:text-foreground",
++                  )}
++                >
++                  <T>Implementer</T>
++                </button>
++              )}
++              {hasReviewer && (
++                <button
++                  type="button"
++                  aria-current={activeTab === "reviewer" ? "page" : undefined}
++                  onClick={() => chooseTab("reviewer")}
++                  className={cn(
++                    "-mb-px inline-flex h-full cursor-pointer items-center gap-1.5 border-b-2 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++                    activeTab === "reviewer"
++                      ? "border-foreground text-foreground"
++                      : "border-transparent text-muted-foreground hover:text-foreground",
++                  )}
++                >
++                  <T>Reviewer</T>
++                </button>
++              )}
++              {hasDiff && (
++                <button
++                  type="button"
++                  aria-current={activeTab === "diff" ? "page" : undefined}
++                  onClick={() => chooseTab("diff")}
++                  className={cn(
++                    "-mb-px inline-flex h-full cursor-pointer items-center gap-1.5 border-b-2 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++                    activeTab === "diff"
++                      ? "border-foreground text-foreground"
++                      : "border-transparent text-muted-foreground hover:text-foreground",
++                  )}
++                >
++                  <T>Diff</T>
++                </button>
++              )}
++              <button
++                type="button"
++                aria-current={activeTab === "overview" ? "page" : undefined}
++                onClick={() => chooseTab("overview")}
++                className={cn(
++                  "-mb-px inline-flex h-full cursor-pointer items-center gap-1.5 border-b-2 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++                  activeTab === "overview"
++                    ? "border-foreground text-foreground"
++                    : "border-transparent text-muted-foreground hover:text-foreground",
++                )}
++              >
++                <T>Overview</T>
++              </button>
++              {(currentElapsed || (activeTab === "implementer" && current.threadId)) && (
++                <div className="ms-auto flex shrink-0 items-center gap-2">
++                  {currentElapsed && (
++                    <span className="font-mono text-2xs text-muted-foreground tabular-nums">
++                      {currentElapsed}
++                    </span>
++                  )}
++                  {activeTab === "implementer" && current.threadId && (
++                    <Button
++                      size="icon-xs"
++                      variant="ghost-muted"
++                      aria-label={gt`Open thread in main view`}
++                      title={gt`Open thread in main view`}
++                      onClick={() => {
++                        if (current.threadId) onOpenThread(current.threadId);
++                      }}
++                    >
++                      <ArrowUpRightIcon className="size-3.5" />
++                    </Button>
++                  )}
++                </div>
++              )}
++            </nav>
++
++            {activeTab === "implementer" && hasImplementer ? (
++              <div className="flex min-h-0 flex-1 flex-col overflow-hidden [&>div>*:first-child]:hidden">
++                {renderImplementer(current, () => chooseTab("overview"))}
++              </div>
++            ) : activeTab === "diff" && hasDiff ? (
++              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
++                {renderDiff(current)}
++              </div>
++            ) : (
++              <div className="scrollbar-gutter-both min-h-0 flex-1 overflow-y-auto px-5 py-5">
++                {activeTab === "reviewer"
++                  ? renderReviewer(current)
++                  : renderOverview(current)}
++              </div>
++            )}
++          </>
++        ) : (
++          <div className="flex flex-1 items-center justify-center p-8 text-xs text-muted-foreground">
++            <T>Select a card to inspect its progress, thread, review, or diff.</T>
++          </div>
++        )}
++      </main>
++
++      {create && (
 +        <Dialog
 +          open
 +          onOpenChange={(open) => {
-+            if (!open) close();
++            if (!open) setCreate(undefined);
 +          }}
 +        >
-+          <DialogPopup className={current ? "sm:max-w-2xl" : undefined}>
++          <DialogPopup>
 +            <DialogHeader>
 +              <DialogTitle>
-+                <span className="block pe-6">{current ? cardTitle(current) : <T>Add card</T>}</span>
++                <T>Add card</T>
 +              </DialogTitle>
-+              <DialogDescription>{current?.projectName ?? create?.projectName}</DialogDescription>
++              <DialogDescription>{create.projectName}</DialogDescription>
 +            </DialogHeader>
-+            {current && (
-+              <DialogPanel>
-+                {current.live ? (
-+                  <LiveStepTracker live={current.live} nowMs={nowMs} variant="detail" />
-+                ) : (
-+                  !current.manualCard && <Status issue={current} />
-+                )}
-+                <Details issue={current} compact onOpenThread={close} onDismissed={close} />
-+              </DialogPanel>
-+            )}
-+            {create ? (
-+              <CardActions source={create} close={close} refresh={refresh} />
-+            ) : (
-+              current &&
-+              (current.backlog || (current.manualCard && stageFor(current) === "done")) && (
-+                <CardActions source={current} card={current} close={close} refresh={refresh} />
-+              )
-+            )}
++            <CardActions source={create} close={() => setCreate(undefined)} refresh={refresh} />
 +          </DialogPopup>
 +        </Dialog>
 +      )}
-+    </section>
++    </div>
 +  );
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,2172 @@
+@@ -0,0 +1,2332 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -1586,25 +1858,30 @@ new file mode 100644
 +import { ThreadId } from "@t3tools/contracts";
 +import { Link, useNavigate } from "@tanstack/react-router";
 +import * as Schema from "effect/Schema";
-+import { isCommandPaletteOpen } from "~/commandPaletteBus";
-+import { PanelLayoutControls } from "~/components/chat/PanelLayoutControls";
++import { DiffStatLabel } from "~/components/chat/DiffStatLabel";
 +import SideThreadPane from "~/components/chat/SideThreadPane";
-+import { TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR } from "~/components/chat/composerFocusRedirect";
-+import { RightPanelTabs, type RightPanelTabsHandle } from "~/components/RightPanelTabs";
++import { DiffFilePathCopyButton } from "~/components/DiffFilePathCopyButton";
++import { getDiffHeaderFileKey } from "~/components/diffs/diffHeaderClick";
++import { StyledDiffCodeView } from "~/components/diffs/StyledDiffCodeView";
++import {
++  WorkspaceBreadcrumb,
++  WorkspaceBreadcrumbItem,
++  WorkspaceBreadcrumbText,
++} from "~/components/WorkspaceBreadcrumb";
 +import { WorkspacePageHeader } from "~/components/WorkspacePageHeader";
 +import { isElectron } from "~/env";
 +import { useLocalStorage } from "~/hooks/useLocalStorage";
-+import { resolveShortcutCommand, shortcutLabelForCommand } from "~/keybindings";
-+import type { SideChatParentPanel } from "~/lib/sideChatPane";
-+import { isTerminalFocused } from "~/lib/terminalFocus";
-+import { usePanelAnimationSettings, usePanelPresence } from "~/panelAnimations";
++import { updateClientSettings, useClientSettings } from "~/hooks/useSettings";
++import { useRenderedAppearance } from "~/hooks/useTheme";
 +import {
-+  selectSelectedRightPanelSurface,
-+  selectThreadRightPanelState,
-+  useRightPanelStore,
-+  type RightPanelSurface,
-+} from "~/rightPanelStore";
-+import { isRightPanelShortcutBlockedByContextMenu } from "~/shortcuts/rightPanelShortcuts";
++  buildFileDiffEntries,
++  getDiffLineStat,
++  getRenderablePatch,
++  resolveFileDiffPath,
++  useDiffThemeName,
++} from "~/lib/diffRendering";
++import type { SideChatParentPanel } from "~/lib/sideChatPane";
++import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
 +import { useProjects, useQuietThreadShell } from "~/state/entities";
 +import { buildThreadRouteParams } from "~/threadRoutes";
 +import { Menu, MenuTrigger, MenuItem, MenuPopup, MenuSeparator } from "~/components/ui/menu";
@@ -1612,38 +1889,46 @@ new file mode 100644
 +import { useOpenInPreferredEditor } from "~/editorPreferences";
 +import { useOpenPrLink } from "~/lib/openPullRequestLink";
 +import { usePrimaryEnvironmentId } from "~/state/environments";
-+import { primaryServerKeybindingsAtom, serverEnvironment } from "~/state/server";
++import { serverEnvironment } from "~/state/server";
 +import { ProjectFavicon, type ProjectFaviconProject } from "../../components/ProjectFavicon";
 +import { part, plural, T, useGT, useMessages } from "gt-react";
 +import {
++  CheckCircle2Icon,
 +  CheckIcon,
 +  ChevronDownIcon,
 +  ChevronRightIcon,
++  ChevronsDownUpIcon,
++  ChevronsUpDownIcon,
 +  CircleAlertIcon,
-+  FileDiffIcon,
++  CircleIcon,
++  Columns2Icon,
 +  GitCommitHorizontalIcon,
-+  InboxIcon,
-+  KanbanIcon,
 +  MessagesSquareIcon,
 +  PauseIcon,
 +  PencilIcon,
 +  PlayIcon,
++  Rows3Icon,
 +  SearchIcon,
++  ShieldCheckIcon,
++  SlidersHorizontalIcon,
++  TerminalIcon,
++  TextWrapIcon,
++  WrenchIcon,
 +} from "lucide-react";
-+import {
-+  createContext,
-+  type ReactNode,
-+  useContext,
-+  useEffect,
-+  useEffectEvent,
-+  useRef,
-+  useState,
-+} from "react";
++import { type ReactNode, useEffect, useState } from "react";
 +
 +import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 +import ChatMarkdown from "~/components/ChatMarkdown";
 +import { Badge } from "~/components/ui/badge";
 +import { Button } from "~/components/ui/button";
++import {
++  Dialog,
++  DialogHeader,
++  DialogPanel,
++  DialogPopup,
++  DialogTitle,
++} from "~/components/ui/dialog";
++import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 +import { Textarea } from "~/components/ui/textarea";
 +import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
 +import {
@@ -1666,10 +1951,8 @@ new file mode 100644
 +import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
 +import { RefreshIcon } from "~/components/ui/refresh-icon";
 +import { Spinner } from "~/components/ui/spinner";
-+import { useNowMinute } from "~/hooks/useNowMinute";
 +import { cn } from "~/lib/utils";
 +import { useEnvironmentQuery } from "~/state/query";
-+import { formatRelativeTimeLabel } from "~/timestampFormat";
 +
 +import {
 +  activityAtom,
@@ -1681,27 +1964,32 @@ new file mode 100644
 +  issueTitle,
 +  outcome,
 +  patchAtom,
++  verifyingReport,
 +  type Issue,
 +  type WorkSettings,
 +} from "./history";
 +
-+function diffLines(diff: string) {
-+  let offset = 0;
-+  return diff.split("\n").map((line) => {
-+    const start = offset;
-+    offset += line.length + 1;
-+    return { line, offset: start };
-+  });
-+}
-+
-+function CommitDiff({ sha, port }: { sha: string; port: number }) {
++function CommitDiff({
++  sha,
++  port,
++  workspaceRoot,
++  commitSelector,
++}: {
++  sha: string;
++  port: number;
++  workspaceRoot: string;
++  commitSelector?: ReactNode;
++}) {
 +  const { data, error, failure, refresh } = useEnvironmentQuery(
 +    patchAtom(port + ":" + sha),
 +    useMessages(),
 +  );
 +  if (error) {
 +    return (
-+      <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
++      <div
++        role="alert"
++        className="flex flex-wrap items-center gap-3 p-5 text-sm text-muted-foreground"
++      >
 +        {failure?.message.includes("413 ") ? (
 +          <T>This patch is too large to preview.</T>
 +        ) : (
@@ -1713,76 +2001,348 @@ new file mode 100644
 +      </div>
 +    );
 +  }
-+  if (!data) return <Spinner />;
-+  return <PatchView title={data.subject} stat={data.stat} diff={data.diff} />;
++  if (!data) {
++    return (
++      <div className="flex flex-1 items-center justify-center p-6 text-xs text-muted-foreground">
++        <T>Loading diff…</T>
++      </div>
++    );
++  }
++  return (
++    <PatchView
++      title={data.subject}
++      diff={data.diff}
++      cacheScope={`stoke-commit:${port}:${sha}`}
++      workspaceRoot={workspaceRoot}
++      headerPrefix={commitSelector}
++    />
++  );
 +}
 +
-+function PatchView({ title, stat, diff }: { title: string; stat?: string; diff: string }) {
++function PatchView({
++  title,
++  diff,
++  cacheScope,
++  workspaceRoot,
++  headerPrefix,
++}: {
++  title: string;
++  diff: string;
++  cacheScope: string;
++  workspaceRoot: string;
++  headerPrefix?: ReactNode;
++}) {
++  const gt = useGT();
++  const messages = useMessages();
++  const resolvedTheme = useRenderedAppearance();
++  const diffThemeName = useDiffThemeName(resolvedTheme);
++  const diffLayout = useClientSettings((settings) => settings.diffLayout);
++  const [wordWrap, setWordWrap] = useState(false);
++  const [collapsedKeys, setCollapsedKeys] = useState<ReadonlySet<string>>(() => new Set());
++
++  const renderable = getRenderablePatch(diff, cacheScope, {}, messages);
++  const entries = renderable?.kind === "files" ? buildFileDiffEntries(renderable.files) : [];
++  const stat = renderable?.kind === "files" ? getDiffLineStat(renderable.files) : null;
++  const allCollapsed =
++    entries.length > 0 && entries.every((entry) => collapsedKeys.has(entry.fileKey));
++
++  const toggleFile = (fileKey: string) =>
++    setCollapsedKeys((current) => {
++      const next = new Set(current);
++      if (next.has(fileKey)) next.delete(fileKey);
++      else next.add(fileKey);
++      return next;
++    });
++
++  const toggleAll = () => {
++    setCollapsedKeys(allCollapsed ? new Set() : new Set(entries.map((entry) => entry.fileKey)));
++  };
++
 +  return (
-+    <div className="min-w-0 overflow-hidden rounded-lg border bg-background">
-+      <div className="border-b px-4 py-3 text-sm font-medium">{title}</div>
-+      <div className="max-h-[50vh] overflow-auto font-mono text-xs leading-5">
-+        {stat && <pre className="border-b px-4 py-2 text-muted-foreground">{stat}</pre>}
-+        {diff ? (
-+          <pre className="w-max min-w-full py-2">
-+            {diffLines(diff).map(({ line, offset }) => (
-+              <span
-+                key={offset}
-+                className={cn(
-+                  "block min-h-5 px-4",
-+                  line.startsWith("+") && "bg-success/10 text-success-foreground",
-+                  line.startsWith("-") && "bg-destructive/10 text-destructive-foreground",
-+                  line.startsWith("@@") && "bg-info/10 text-info-foreground",
-+                )}
-+              >
-+                {line}
-+              </span>
-+            ))}
-+          </pre>
-+        ) : null}
++    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
++      <div className="flex h-9 shrink-0 items-center gap-2.5 border-b border-border/60 bg-background px-4">
++        {headerPrefix}
++        <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">{title}</span>
++        {stat && entries.length > 0 && (
++          <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
++            <span className="hidden tabular-nums sm:inline">
++              {gt`${plural(
++                { count: entries.length },
++                {
++                  one: part`${{ count: entries.length }} file`,
++                  other: part`${{ count: entries.length }} files`,
++                },
++              )}`}
++            </span>
++            <DiffStatLabel additions={stat.additions} deletions={stat.deletions} layout="inline" />
++          </div>
++        )}
++        {entries.length > 0 && (
++          <div className="flex shrink-0 items-center gap-1">
++            <SharedTooltipTrigger
++              render={
++                <Button
++                  size="icon-xs"
++                  variant="ghost"
++                  aria-label={allCollapsed ? gt`Expand all files` : gt`Collapse all files`}
++                  onClick={toggleAll}
++                />
++              }
++              label={allCollapsed ? gt`Expand all files` : gt`Collapse all files`}
++            >
++              {allCollapsed ? (
++                <ChevronsUpDownIcon className="size-3.5" />
++              ) : (
++                <ChevronsDownUpIcon className="size-3.5" />
++              )}
++            </SharedTooltipTrigger>
++            <ToggleGroup
++              aria-label={gt`Diff layout`}
++              className="shrink-0"
++              variant="segmented"
++              value={[diffLayout]}
++              onValueChange={(value) => {
++                const next = value[0];
++                if (next === "stacked" || next === "split") {
++                  updateClientSettings({ diffLayout: next });
++                }
++              }}
++            >
++              <Toggle aria-label={gt`Stacked diff view`} value="stacked">
++                <Rows3Icon className="size-3.5" />
++              </Toggle>
++              <Toggle aria-label={gt`Split diff view`} value="split">
++                <Columns2Icon className="size-3.5" />
++              </Toggle>
++            </ToggleGroup>
++            <SharedTooltipTrigger
++              render={
++                <Toggle
++                  aria-label={
++                    wordWrap ? gt`Disable diff line wrapping` : gt`Enable diff line wrapping`
++                  }
++                  variant="ghost"
++                  size="sm"
++                  pressed={wordWrap}
++                  onPressedChange={(pressed) => setWordWrap(Boolean(pressed))}
++                />
++              }
++              label={wordWrap ? gt`Disable line wrapping` : gt`Enable line wrapping`}
++            >
++              <TextWrapIcon className="size-3.5" />
++            </SharedTooltipTrigger>
++          </div>
++        )}
 +      </div>
++
++      {renderable?.kind === "files" ? (
++        <div
++          className="min-h-0 min-w-0 flex-1 overflow-hidden"
++          onClickCapture={(event) => {
++            const path = event.nativeEvent.composedPath();
++            for (const node of path) {
++              if (node instanceof HTMLButtonElement || node instanceof HTMLAnchorElement) return;
++            }
++            const header = path.find(
++              (node): node is HTMLElement =>
++                node instanceof HTMLElement && node.hasAttribute("data-diffs-header"),
++            );
++            const fileKey = header ? getDiffHeaderFileKey(header) : null;
++            if (fileKey) toggleFile(fileKey);
++          }}
++        >
++          <StyledDiffCodeView
++            key={cacheScope}
++            className="h-full min-h-0 overflow-auto"
++            unsafeCSSExtra="[data-diffs-header] { cursor: pointer; user-select: none; } [data-title]:hover { color: inherit !important; }"
++            items={entries.map(({ fileDiff, fileKey, fileVersion }) => {
++              const collapsed = collapsedKeys.has(fileKey);
++              return {
++                id: fileKey,
++                type: "diff" as const,
++                fileDiff,
++                collapsed,
++                version: fileVersion + Number(collapsed),
++              };
++            })}
++            options={{
++              diffStyle: diffLayout === "split" ? "split" : "unified",
++              lineDiffType: "none",
++              overflow: wordWrap ? "wrap" : "scroll",
++              theme: diffThemeName,
++              preferredHighlighter: PREFERRED_HIGHLIGHTER,
++              themeType: resolvedTheme,
++              stickyHeaders: true,
++              onItemCollapsedChange: (_item, nextItem) => {
++                setCollapsedKeys((current) => {
++                  const next = new Set(current);
++                  if (nextItem.collapsed === true) next.add(nextItem.id);
++                  else next.delete(nextItem.id);
++                  return next;
++                });
++              },
++            }}
++            renderHeaderPrefix={(item) => {
++              if (item.type !== "diff") return null;
++              const collapsed = item.collapsed === true;
++              const filePath = resolveFileDiffPath(item.fileDiff);
++              return (
++                <SharedTooltipTrigger
++                  render={
++                    <Button
++                      size="icon-micro"
++                      variant="ghost"
++                      className="-ms-0.5"
++                      aria-label={
++                        collapsed
++                          ? gt`Expand ${{ path: filePath }}`
++                          : gt`Collapse ${{ path: filePath }}`
++                      }
++                      aria-expanded={!collapsed}
++                      data-diff-file-key={item.id}
++                      onClick={(event) => {
++                        event.stopPropagation();
++                        toggleFile(item.id);
++                      }}
++                    />
++                  }
++                  label={collapsed ? gt`Expand diff` : gt`Collapse diff`}
++                >
++                  {collapsed ? (
++                    <ChevronRightIcon className="size-4 text-muted-foreground/80" />
++                  ) : (
++                    <ChevronDownIcon className="size-4 text-muted-foreground/80" />
++                  )}
++                </SharedTooltipTrigger>
++              );
++            }}
++            renderHeaderFilenameSuffix={(item) => {
++              if (item.type !== "diff") return null;
++              return (
++                <span data-diff-copy-path className="inline-flex">
++                  <DiffFilePathCopyButton
++                    filePath={resolveFileDiffPath(item.fileDiff)}
++                    workspaceRoot={workspaceRoot}
++                  />
++                </span>
++              );
++            }}
++          />
++        </div>
++      ) : (
++        <div className="min-h-0 flex-1 overflow-auto p-4">
++          {renderable?.kind === "raw" && (
++            <p className="mb-2 text-2xs text-muted-foreground">{renderable.reason}</p>
++          )}
++          <pre
++            className={cn(
++              "font-mono text-xs leading-5 text-muted-foreground",
++              wordWrap && "whitespace-pre-wrap wrap-break-word",
++            )}
++          >
++            {renderable?.kind === "raw" ? renderable.text : diff}
++          </pre>
++        </div>
++      )}
 +    </div>
 +  );
 +}
 +
-+function Changes({ ids, port }: { ids: string[]; port: number }) {
++function Changes({
++  ids,
++  port,
++  workspaceRoot,
++}: {
++  ids: string[];
++  port: number;
++  workspaceRoot: string;
++}) {
 +  const [choice, setChoice] = useState<string>();
 +  const selected = choice && ids.includes(choice) ? choice : ids[0];
-+  return (
-+    <div className="space-y-3">
-+      <div className="flex flex-wrap gap-1">
++  const selector =
++    ids.length > 1 ? (
++      <div className="flex shrink-0 items-center gap-1">
 +        {ids.map((sha) => (
 +          <Button
 +            key={sha}
-+            size="compact"
++            size="xs"
 +            variant={sha === selected ? "secondary" : "ghost-muted"}
 +            aria-pressed={sha === selected}
 +            title={sha}
 +            onClick={() => setChoice(sha)}
 +          >
 +            <GitCommitHorizontalIcon />
-+            <code>{sha.slice(0, 9)}</code>
++            <code>{sha.slice(0, 7)}</code>
 +          </Button>
 +        ))}
 +      </div>
-+      {selected && <CommitDiff port={port} sha={selected} />}
-+    </div>
-+  );
++    ) : undefined;
++  return selected ? (
++    <CommitDiff
++      port={port}
++      sha={selected}
++      workspaceRoot={workspaceRoot}
++      commitSelector={selector}
++    />
++  ) : null;
 +}
 +
-+function Reports({ issue }: { issue: Issue }) {
++function ReportSkillLabel({ skill }: { skill: string }) {
++  switch (skill.toLowerCase()) {
++    case "review":
++      return <T>Review</T>;
++    case "execute":
++      return <T>Implementation</T>;
++    case "repair":
++      return <T>Repair</T>;
++    case "test":
++    case "testing":
++      return <T>Testing</T>;
++    default:
++      return <span className="capitalize">{skill}</span>;
++  }
++}
++
++function ReportSkillIcon({ skill }: { skill: string }) {
++  switch (skill.toLowerCase()) {
++    case "review":
++      return <ShieldCheckIcon aria-hidden className="size-3.5 shrink-0 text-info-foreground" />;
++    case "repair":
++      return <WrenchIcon aria-hidden className="size-3.5 shrink-0 text-warning-foreground" />;
++    case "test":
++    case "testing":
++      return <TerminalIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />;
++    default:
++      return <MessagesSquareIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />;
++  }
++}
++
++function Reports({
++  issue,
++  expandLatest = false,
++}: {
++  issue: Issue;
++  expandLatest?: boolean;
++}) {
++  const ordered = issue.reports.toReversed();
 +  return (
-+    <div className="divide-y">
-+      {issue.reports.toReversed().map((report) => (
-+        <Collapsible key={report.id}>
-+          <CollapsibleTrigger className="group flex w-full min-w-0 items-center gap-2 rounded-sm py-3 text-start text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
++    <div className="divide-y divide-border/60">
++      {ordered.map((report, index) => (
++        <Collapsible key={report.id} defaultOpen={expandLatest && index === 0}>
++          <CollapsibleTrigger className="group flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-sm px-1 py-2.5 text-start text-xs text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
 +            <ChevronRightIcon
 +              aria-hidden
-+              className="size-3.5 shrink-0 group-data-panel-open:rotate-90"
++              className="size-3.5 shrink-0 transition-transform duration-150 group-data-panel-open:rotate-90"
 +            />
-+            <span className="font-medium text-foreground capitalize">{report.skill}</span>
-+            <span className="min-w-0 truncate">{report.model}</span>
-+            <time dateTime={report.created_at} className="ms-auto shrink-0">
++            <ReportSkillIcon skill={report.skill} />
++            <span className="font-medium text-foreground">
++              <ReportSkillLabel skill={report.skill} />
++            </span>
++            {report.model && <span className="min-w-0 truncate">{report.model}</span>}
++            <time
++              dateTime={report.created_at}
++              className="ms-auto shrink-0 font-mono text-2xs tabular-nums"
++            >
 +              {new Date(report.created_at).toLocaleString(undefined, {
 +                dateStyle: "short",
 +                timeStyle: "short",
@@ -1790,25 +2350,27 @@ new file mode 100644
 +            </time>
 +          </CollapsibleTrigger>
 +          <CollapsiblePanel animate={false}>
-+            <div className="space-y-3 pb-4 sm:ps-6">
++            <div className="space-y-3 pt-1 pb-4 sm:ps-7">
 +              {report.summary ? (
-+                <ChatMarkdown cwd={undefined} text={report.summary} parseRawHtml={false} />
++                <div className="max-w-prose">
++                  <ChatMarkdown cwd={undefined} text={report.summary} parseRawHtml={false} />
++                </div>
 +              ) : (
-+                <p className="text-sm text-muted-foreground">
++                <p className="text-xs text-muted-foreground">
 +                  <T>No final message was recorded.</T>
 +                </p>
 +              )}
 +              {report.details && (
 +                <Collapsible>
-+                  <CollapsibleTrigger className="group flex items-center gap-1.5 rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
++                  <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 rounded-sm text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
 +                    <ChevronRightIcon
 +                      aria-hidden
-+                      className="size-3.5 group-data-panel-open:rotate-90"
++                      className="size-3.5 transition-transform duration-150 group-data-panel-open:rotate-90"
 +                    />
 +                    <T>Messages</T>
 +                  </CollapsibleTrigger>
 +                  <CollapsiblePanel animate={false}>
-+                    <div className="mt-3 max-h-96 overflow-y-auto">
++                    <div className="mt-2.5 max-h-96 overflow-y-auto border-s-2 border-border ps-3.5">
 +                      <ChatMarkdown cwd={undefined} text={report.details} parseRawHtml={false} />
 +                    </div>
 +                  </CollapsiblePanel>
@@ -2091,27 +2653,7 @@ new file mode 100644
 +}
 +
 +const STOKE_PANEL_THREAD_ID = ThreadId.make("__stoke_board_panel__");
-+const EMPTY_SET: ReadonlySet<string> = new Set();
-+const EMPTY_RECORD = {} as const;
-+const EMPTY_MAP = new Map<string, string>();
 +const THREAD_ID_PATTERN = /^[a-zA-Z0-9_-]+(?::[a-zA-Z0-9_-]+)*$/;
-+
-+function getShortcutContext() {
-+  return {
-+    terminalFocus: isTerminalFocused(),
-+    terminalOpen: false,
-+    previewFocus: false,
-+    previewOpen: false,
-+    modelPickerOpen: false,
-+    isWeb: !isElectron,
-+    isDesktop: isElectron,
-+  };
-+}
-+
-+const SideThreadContext = createContext<{
-+  activeThreadId: string | null;
-+  openThread: (threadId: string) => void;
-+} | null>(null);
 +
 +function useLocalThreadRef(id: string | undefined) {
 +  const primary = usePrimaryEnvironmentId();
@@ -2120,33 +2662,9 @@ new file mode 100644
 +    : null;
 +}
 +
-+function OpenThread({
-+  threadId,
-+  onOpened,
-+}: {
-+  threadId: string;
-+  onOpened?: (() => void) | undefined;
-+}) {
++function OpenThread({ threadId }: { threadId: string }) {
 +  const ref = useLocalThreadRef(threadId);
-+  const sideThread = useContext(SideThreadContext);
 +  if (!ref) return null;
-+  const isActive = sideThread?.activeThreadId === threadId;
-+  if (sideThread) {
-+    return (
-+      <Button
-+        size="compact"
-+        variant={isActive ? "secondary" : "outline"}
-+        aria-pressed={isActive}
-+        onClick={() => {
-+          sideThread.openThread(threadId);
-+          onOpened?.();
-+        }}
-+      >
-+        <MessagesSquareIcon aria-hidden />
-+        {isActive ? <T>Watching thread</T> : <T>Open thread</T>}
-+      </Button>
-+    );
-+  }
 +  return (
 +    <Button
 +      size="compact"
@@ -2159,55 +2677,35 @@ new file mode 100644
 +  );
 +}
 +
-+function ReportSource({
-+  report,
-+  onOpened,
-+}: {
-+  report: NonNullable<Issue["report"]>;
-+  onOpened?: (() => void) | undefined;
-+}) {
++function ReportSource({ report }: { report: NonNullable<Issue["report"]> }) {
 +  const ref = useLocalThreadRef(report.thread_id);
-+  const sideThread = useContext(SideThreadContext);
 +  const title = useQuietThreadShell(ref)?.title.trim();
 +  const gt = useGT();
 +  return (
-+    <div className="min-w-0 space-y-1.5 border-s-2 ps-3 text-sm">
++    <div className="min-w-0 space-y-2 border-s-2 border-border ps-3.5 text-sm">
 +      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
 +        <span>
 +          <T>Reported</T>
 +        </span>
-+        {ref &&
-+          (sideThread && report.thread_id ? (
-+            <button
-+              type="button"
-+              onClick={() => {
-+                if (report.thread_id) {
-+                  sideThread.openThread(report.thread_id);
-+                  onOpened?.();
-+                }
-+              }}
-+              className="inline-flex min-w-0 cursor-pointer items-center gap-1 font-medium text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-+            >
-+              <MessagesSquareIcon aria-hidden className="size-3.5 shrink-0" />
-+              <span className="truncate">{title || gt`Open source chat`}</span>
-+            </button>
-+          ) : (
-+            <Link
-+              to="/$environmentId/$threadId"
-+              params={buildThreadRouteParams(ref)}
-+              className="inline-flex min-w-0 items-center gap-1 font-medium text-foreground hover:underline"
-+            >
-+              <MessagesSquareIcon aria-hidden className="size-3.5 shrink-0" />
-+              <span className="truncate">{title || gt`Open source chat`}</span>
-+            </Link>
-+          ))}
-+        <time dateTime={report.created_at}>{new Date(report.created_at).toLocaleDateString()}</time>
++        {ref && (
++          <Link
++            to="/$environmentId/$threadId"
++            params={buildThreadRouteParams(ref)}
++            className="inline-flex min-w-0 items-center gap-1 rounded-sm font-medium text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++          >
++            <MessagesSquareIcon aria-hidden className="size-3.5 shrink-0" />
++            <span className="truncate">{title || gt`Open source chat`}</span>
++          </Link>
++        )}
++        <time dateTime={report.created_at} className="tabular-nums">
++          {new Date(report.created_at).toLocaleDateString()}
++        </time>
 +      </div>
-+      <p className="max-h-40 overflow-y-auto leading-5 whitespace-pre-wrap wrap-anywhere select-text">
++      <p className="max-h-48 overflow-y-auto text-xs leading-5 whitespace-pre-wrap wrap-anywhere text-foreground/90 select-text">
 +        {report.evidence}
 +      </p>
 +      {report.files?.length ? (
-+        <ul className="space-y-0.5 font-mono text-xs wrap-anywhere text-muted-foreground select-text">
++        <ul className="space-y-0.5 border-t border-border/50 pt-2 font-mono text-2xs wrap-anywhere text-muted-foreground select-text">
 +          {report.files.map((file) => (
 +            <li key={file}>{file}</li>
 +          ))}
@@ -2374,11 +2872,72 @@ new file mode 100644
 +  );
 +}
 +
-+function AcceptanceCriteria({ issue }: { issue: Issue }) {
++function AcceptanceCriteria({
++  issue,
++  defaultOpen = false,
++  rich = false,
++}: {
++  issue: Issue;
++  defaultOpen?: boolean;
++  rich?: boolean;
++}) {
 +  const criteria = issue.acceptance;
 +  if (!criteria?.length) return null;
++  const evidencedCount = criteria.filter((_, index) =>
++    Boolean(issue.acceptanceEvidence?.[index]?.trim()),
++  ).length;
++  if (rich) {
++    return (
++      <section className="space-y-2.5">
++        <div className="flex items-center justify-between gap-2">
++          <h3 className="text-xs font-medium text-foreground">
++            <T>Acceptance criteria</T>
++          </h3>
++          <span className="font-mono text-2xs text-muted-foreground tabular-nums">
++            {evidencedCount > 0 ? `${evidencedCount}/${criteria.length}` : criteria.length}
++          </span>
++        </div>
++        <ul className="divide-y divide-border/60 border-t border-border/60">
++          {criteria.map((criterion, index) => {
++            const evidence = issue.acceptanceEvidence?.[index]?.trim();
++            return (
++              <li key={criterion} className="flex items-start gap-2.5 py-2.5 text-sm">
++                {evidence ? (
++                  <CheckCircle2Icon
++                    aria-hidden
++                    className="mt-0.5 size-4 shrink-0 text-success-foreground"
++                  />
++                ) : (
++                  <CircleIcon
++                    aria-hidden
++                    className="mt-0.5 size-4 shrink-0 text-muted-foreground/50"
++                  />
++                )}
++                <div className="min-w-0 flex-1 space-y-1">
++                  <p className="text-xs leading-5 font-medium text-foreground wrap-anywhere select-text">
++                    {criterion}
++                  </p>
++                  {evidence && (
++                    <details className="group/ev">
++                      <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-2xs text-muted-foreground hover:text-foreground">
++                        <ChevronRightIcon aria-hidden className="size-3 group-open/ev:rotate-90" />
++                        <T>Verification output</T>
++                      </summary>
++                      <p className="mt-1 border-s-2 border-border ps-2.5 text-xs leading-5 whitespace-pre-wrap wrap-anywhere text-muted-foreground select-text">
++                        {evidence}
++                      </p>
++                    </details>
++                  )}
++                </div>
++              </li>
++            );
++          })}
++        </ul>
++      </section>
++    );
++  }
 +  return (
-+    <details className="group/criteria text-sm">
++    <details open={defaultOpen} className="group/criteria text-sm">
 +      <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
 +        <ChevronRightIcon aria-hidden className="size-3.5 group-open/criteria:rotate-90" />
 +        <T>Acceptance criteria</T>
@@ -2403,23 +2962,10 @@ new file mode 100644
 +  );
 +}
 +
-+function IssueDetails({
-+  issue,
-+  compact = false,
-+  onOpenThread,
-+  onDismissed,
-+}: {
-+  issue: InboxIssue;
-+  compact?: boolean;
-+  onOpenThread?: (() => void) | undefined;
-+  onDismissed?: (() => void) | undefined;
-+}) {
-+  const gt = useGT();
-+  const [view, setView] = useState<"reports" | "diff" | null>(null);
-+  const ids = commitIds(issue);
++function InspectorOverview({ issue }: { issue: InboxIssue }) {
 +  const attachments = issueAttachments(issue);
 +  return (
-+    <div className={cn("min-w-0 space-y-4", !compact && "px-4 pb-5 sm:ps-11 sm:pe-6")}>
++    <div className="min-w-0 max-w-3xl space-y-5">
 +      {attachments.length > 0 && (
 +        <CardAttachments
 +          port={issue.feed.port}
@@ -2429,83 +2975,178 @@ new file mode 100644
 +        />
 +      )}
 +      {issue.description && issue.description !== issue.report?.evidence && (
-+        <p className="text-sm whitespace-pre-wrap wrap-anywhere select-text">{issue.description}</p>
++        <p className="text-sm leading-6 whitespace-pre-wrap wrap-anywhere text-foreground/95 select-text">
++          {issue.description}
++        </p>
 +      )}
 +      {(issue.brief ||
 +        issue.transfer ||
 +        issue.measurement ||
 +        issue.pullRequest ||
-+        issue.experimentReason) && <IssueBrief issue={issue} />}
-+      <AcceptanceCriteria issue={issue} />
++        issue.experimentReason) && (
++        <div className="border-t border-border/60 pt-4">
++          <IssueBrief issue={issue} />
++        </div>
++      )}
 +      {outcome(issue) === "blocked" &&
 +      /root checkout has uncommitted changes/i.test(issue.reason) ? (
-+        <BlockedCheckout key={issue.retry} issue={issue} />
++        <div className="rounded-lg bg-warning-surface p-3.5">
++          <BlockedCheckout key={issue.retry} issue={issue} />
++        </div>
 +      ) : (
 +        issue.reason &&
 +        !issue.experimentArchived &&
 +        !issue.transfer?.message?.includes(issue.reason) && (
-+          <p className="text-sm wrap-anywhere text-warning-foreground">{issue.reason}</p>
++          <p className="flex items-start gap-2 rounded-lg bg-warning-surface px-3.5 py-2.5 text-xs leading-5 wrap-anywhere text-warning-foreground">
++            <CircleAlertIcon aria-hidden className="mt-0.5 size-3.5 shrink-0" />
++            <span>{issue.reason}</span>
++          </p>
 +        )
 +      )}
-+      {issue.report && <ReportSource report={issue.report} onOpened={onOpenThread} />}
-+      {(issue.waitingForInput || issue.workStatus === "input") && issue.threadId && (
-+        <p className="text-sm text-muted-foreground">
-+          <T>Choose Open thread to review the request and respond.</T>
-+        </p>
-+      )}
-+      <div className="flex flex-wrap items-center gap-2">
-+        {!issue.experimentArchived && issue.transfer && (
-+          <ApplyFix
-+            key={issue.transfer.source + issue.transfer.status}
-+            issue={issue}
-+            transfer={issue.transfer}
-+            onDismissed={onDismissed}
-+          />
-+        )}
-+        {issue.threadId && <OpenThread threadId={issue.threadId} onOpened={onOpenThread} />}
-+        {ids.length > 0 && (
-+          <Button
-+            size="compact"
-+            variant={view === "diff" ? "secondary" : "outline"}
-+            aria-expanded={view === "diff"}
-+            onClick={() => setView(view === "diff" ? null : "diff")}
-+          >
-+            <FileDiffIcon />
-+            <T>Diff</T>
-+          </Button>
-+        )}
-+        {issue.reports.length > 0 && (
-+          <Button
-+            size="compact"
-+            variant={view === "reports" ? "secondary" : "outline"}
-+            aria-expanded={view === "reports"}
-+            onClick={() => setView(view === "reports" ? null : "reports")}
-+          >
-+            <MessagesSquareIcon />
-+            <T>Agent reports</T>
-+          </Button>
-+        )}
-+      </div>
-+      {view && (
-+        <div className="min-w-0 border-t pt-4 text-sm wrap-anywhere">
-+          {view === "diff" ? (
-+            issue.transfer?.patch ? (
-+              <PatchView
-+                title={
-+                  issue.transfer.adapted === false
-+                    ? gt`Fix for ${issue.transfer.branch}`
-+                    : gt`Adapted fix for ${issue.transfer.branch}`
-+                }
-+                diff={issue.transfer.patch}
-+              />
-+            ) : (
-+              <Changes port={issue.feed.port} ids={ids} />
-+            )
++      {issue.report && <ReportSource report={issue.report} />}
++    </div>
++  );
++}
++
++function InspectorReviewer({ issue }: { issue: InboxIssue }) {
++  const gt = useGT();
++  const approved = verifyingReport(issue);
++  const reviewReport = issue.reports.toReversed().find((r) => r.skill === "review");
++  const rejection = issue.reports
++    .toReversed()
++    .find((r) => r.summary.startsWith("Independent review rejected the fix:"));
++  const reviewingNow = issue.live?.stage === "review";
++  const testingNow = issue.live?.stage === "testing";
++  const nowMs = useNowSecond(Boolean((testingNow || reviewingNow) && issue.live?.startedAt));
++  const liveElapsed = formatElapsed(issue.live?.startedAt, nowMs);
++  const reviewActor = shortActor(
++    reviewingNow ? issue.live?.actor : (reviewReport?.model ?? approved?.model),
++  );
++
++  const verdict = reviewingNow
++    ? {
++        tone: "info" as const,
++        label: gt`Review in progress`,
++        actor: reviewActor,
++        elapsed: liveElapsed,
++        detail:
++          issue.live?.detail ||
++          gt`Checking the patch independently against the acceptance criteria.`,
++      }
++    : testingNow
++      ? {
++          tone: "info" as const,
++          label: gt`Running test suite`,
++          actor: shortActor(issue.live?.actor) ?? ("stoke" as const),
++          elapsed: liveElapsed,
++          detail:
++            issue.live?.detail ||
++            gt`Running the project checks in an isolated checkout before sending the patch to review.`,
++        }
++      : approved || outcome(issue) === "applied" || outcome(issue) === "ready"
++        ? {
++            tone: "success" as const,
++            label: gt`Approved`,
++            actor: reviewActor,
++            elapsed: null,
++            detail:
++              issue.brief?.verification ||
++              (reviewReport?.summary.split(/\s+Verified\s+1:/i)[0]?.trim() || undefined),
++          }
++        : rejection
++          ? {
++              tone: "warning" as const,
++              label: gt`Changes requested`,
++              actor: reviewActor,
++              elapsed: null,
++              detail: rejection.summary.replace(/^Independent review rejected the fix:\s*/i, ""),
++            }
++          : {
++              tone: "neutral" as const,
++              label: gt`Pending review`,
++              actor: undefined,
++              elapsed: null,
++              detail: undefined,
++            };
++
++  return (
++    <div className="min-w-0 max-w-3xl space-y-5">
++      <div className="space-y-1.5 border-b border-border/60 pb-4">
++        <div className="flex flex-wrap items-center gap-2">
++          {verdict.tone === "success" ? (
++            <CheckCircle2Icon aria-hidden className="size-4 shrink-0 text-success-foreground" />
++          ) : verdict.tone === "warning" ? (
++            <CircleAlertIcon aria-hidden className="size-4 shrink-0 text-warning-foreground" />
 +          ) : (
-+            <Reports issue={issue} />
++            <CircleIcon aria-hidden className="size-4 shrink-0 text-muted-foreground/60" />
++          )}
++          <span className="text-sm font-medium text-foreground">{verdict.label}</span>
++          {verdict.actor && (
++            <span className="text-xs text-muted-foreground">
++              <ActorName actor={verdict.actor} />
++            </span>
++          )}
++          {verdict.elapsed && (
++            <span className="font-mono text-2xs text-muted-foreground tabular-nums">
++              {verdict.elapsed}
++            </span>
 +          )}
 +        </div>
++        {testingNow && issue.live?.command && (
++          <div className="ps-6">
++            <code className="inline-block rounded-sm bg-muted/60 px-2 py-0.5 font-mono text-2xs text-foreground/90">
++              {issue.live.command}
++            </code>
++          </div>
++        )}
++        {verdict.detail && (
++          <p className="ps-6 text-xs leading-5 whitespace-pre-wrap text-muted-foreground wrap-anywhere select-text">
++            {verdict.detail}
++          </p>
++        )}
++      </div>
++
++      <AcceptanceCriteria issue={issue} rich />
++
++      {issue.reports.length > 0 && (
++        <details className="group/raw border-t border-border/60 pt-3">
++          <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
++            <ChevronRightIcon aria-hidden className="size-3.5 group-open/raw:rotate-90" />
++            <T>Raw check &amp; review log</T>
++            <span className="font-mono text-2xs tabular-nums">{issue.reports.length}</span>
++          </summary>
++          <div className="mt-2">
++            <Reports issue={issue} />
++          </div>
++        </details>
 +      )}
++    </div>
++  );
++}
++
++function InspectorDiff({ issue }: { issue: InboxIssue }) {
++  const gt = useGT();
++  const ids = commitIds(issue);
++  if (issue.transfer?.patch) {
++    return (
++      <PatchView
++        title={
++          issue.transfer.adapted === false
++            ? gt`Fix for ${issue.transfer.branch}`
++            : gt`Adapted fix for ${issue.transfer.branch}`
++        }
++        diff={issue.transfer.patch}
++        cacheScope={`stoke-transfer:${issue.feed.port}:${issue.id}:${issue.transfer.source}`}
++        workspaceRoot={issue.feed.root}
++      />
++    );
++  }
++  if (ids.length > 0) {
++    return <Changes port={issue.feed.port} ids={ids} workspaceRoot={issue.feed.root} />;
++  }
++  return (
++    <div className="flex flex-1 items-center justify-center p-6 text-xs text-muted-foreground">
++      <T>No diff recorded yet.</T>
 +    </div>
 +  );
 +}
@@ -2656,67 +3297,6 @@ new file mode 100644
 +        </Badge>
 +      );
 +  }
-+}
-+
-+function Issues({ items, attention }: { items: readonly InboxIssue[]; attention: boolean }) {
-+  const [selected, setSelected] = useState<string>();
-+  const now = Date.parse(`${useNowMinute()}:00.000Z`);
-+  const m = useMessages();
-+  if (!items.length) return null;
-+  return (
-+    <section>
-+      <h2 className="mb-2 flex items-center gap-2 text-sm font-medium">
-+        {attention ? <T>Unfinished</T> : <T>Completed</T>}
-+        <Badge variant="secondary">{items.length}</Badge>
-+      </h2>
-+      <div className="divide-y overflow-hidden rounded-xl border">
-+        {items.map((issue) => {
-+          const key = issue.feed.port + ":" + issue.id;
-+          const open = selected === key;
-+
-+          const Arrow = open ? ChevronDownIcon : ChevronRightIcon;
-+          return (
-+            <article key={key} className={cn(open && "bg-muted/30")}>
-+              <button
-+                type="button"
-+                aria-expanded={open}
-+                onClick={() => setSelected(open ? undefined : key)}
-+                className="group flex w-full min-w-0 cursor-pointer items-center gap-3 px-4 py-4 text-start hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-+              >
-+                <ProjectFavicon
-+                  project={issue.project}
-+                  fallbackProjects={issue.project.fallbackProjects}
-+                  className="size-4 shrink-0"
-+                />
-+                <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1.5">
-+                  <span className="min-w-0 flex-[1_1_18rem] text-sm leading-5 font-medium wrap-anywhere">
-+                    <span className="block text-xs font-normal text-muted-foreground">
-+                      {issue.projectName}
-+                    </span>
-+                    {issue.report?.title ?? issueTitle(issue.title)}
-+                  </span>
-+                  <span className="flex items-center gap-3">
-+                    <IssueStatus issue={issue} />
-+                    <time
-+                      dateTime={issue.at}
-+                      className="min-w-10 text-end text-xs whitespace-nowrap text-muted-foreground"
-+                    >
-+                      {formatRelativeTimeLabel(issue.at, now, m)}
-+                    </time>
-+                  </span>
-+                </span>
-+                <Arrow
-+                  aria-hidden
-+                  className="size-4 shrink-0 text-muted-foreground group-hover:text-foreground"
-+                />
-+              </button>
-+              {open && <IssueDetails issue={issue} />}
-+            </article>
-+          );
-+        })}
-+      </div>
-+    </section>
-+  );
 +}
 +
 +function clockTime(iso: string) {
@@ -2924,9 +3504,7 @@ new file mode 100644
 +    };
 +  }, [refresh]);
 +  const [open, setOpen] = useState(false);
-+  const sideThread = useContext(SideThreadContext);
 +  const run = data?.active.find((task) => task.stage !== "schedule") ?? data?.active[0];
-+  const runThreadRef = useLocalThreadRef(run?.threadId);
 +  const nowMs = useNowSecond(Boolean(run?.startedAt));
 +  if (error)
 +    return (
@@ -2984,8 +3562,6 @@ new file mode 100644
 +  const taskTitle =
 +    run && run.stage !== "schedule" ? (run.report?.title ?? issueTitle(run.title)) : null;
 +  const headline = taskTitle ?? (run ? label : (scan ?? label));
-+  const runThreadId = run?.threadId;
-+  const watchingRun = runThreadId !== undefined && sideThread?.activeThreadId === runThreadId;
 +  const runActor = shortActor(run?.actor || run?.model);
 +  const runElapsed = formatElapsed(run?.startedAt, nowMs);
 +  const extraRuns = data.active.filter((task) => task !== run && task.stage !== "schedule").length;
@@ -3018,14 +3594,6 @@ new file mode 100644
 +              {data.queued.length > 0 && <span>{gt`${data.queued.length} queued`}</span>}
 +              {headline !== label && (
 +                <span className="inline-flex items-center gap-1.5">
-+                  <span
-+                    className={cn(
-+                      "size-1.5 rounded-full",
-+                      run && !paused && run.stage !== "reconnecting"
-+                        ? "bg-success"
-+                        : "bg-muted-foreground/60",
-+                    )}
-+                  />
 +                  {run && !paused && runActor && (
 +                    <>
 +                      <span className="font-medium text-foreground">
@@ -3050,17 +3618,6 @@ new file mode 100644
 +            </span>
 +          </span>
 +        </button>
-+        {runThreadId && runThreadRef && sideThread && (
-+          <Button
-+            size="xs"
-+            variant={watchingRun ? "secondary" : "outline"}
-+            aria-pressed={watchingRun}
-+            onClick={() => sideThread.openThread(runThreadId)}
-+          >
-+            <MessagesSquareIcon aria-hidden />
-+            {watchingRun ? <T>Watching</T> : <T>Watch live</T>}
-+          </Button>
-+        )}
 +        <button
 +          type="button"
 +          aria-expanded={open}
@@ -3292,34 +3849,8 @@ new file mode 100644
 +export function StokeInbox() {
 +  const primary = usePrimaryEnvironmentId();
 +  const navigate = useNavigate();
-+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
 +  const panelRef = primary ? scopeThreadRef(primary, STOKE_PANEL_THREAD_ID) : null;
-+  const rightPanelState = useRightPanelStore((state) =>
-+    selectThreadRightPanelState(state.byThreadKey, panelRef),
-+  );
-+  const selectedSurface = useRightPanelStore((state) =>
-+    selectSelectedRightPanelSurface(state.byThreadKey, panelRef),
-+  );
-+  const threadSurfaces = rightPanelState.surfaces.filter((surface) => surface.kind === "thread");
-+  const panelSurface =
-+    selectedSurface?.kind === "thread" ? selectedSurface : (threadSurfaces[0] ?? null);
-+  const { active: panelAnimationsActive, durationMs } = usePanelAnimationSettings();
-+  const presenceValue = { activeSurface: panelSurface, surfaces: threadSurfaces };
-+  const presence = usePanelPresence(
-+    rightPanelState.isOpen && panelSurface !== null,
-+    presenceValue,
-+    panelAnimationsActive,
-+    panelRef?.threadId ?? null,
-+    durationMs,
-+  );
-+  const renderedSurface = presence.value?.activeSurface ?? null;
-+  const activeThreadId = rightPanelState.isOpen && panelSurface ? panelSurface.threadId : null;
-+  const rightPanelTabsRef = useRef<RightPanelTabsHandle>(null);
 +
-+  const openSideThread = (threadId: string) => {
-+    if (!panelRef || !THREAD_ID_PATTERN.test(threadId)) return;
-+    useRightPanelStore.getState().openThread(panelRef, ThreadId.make(threadId));
-+  };
 +  const openInMainView = (threadId: ThreadId) => {
 +    if (!primary) return;
 +    void navigate({
@@ -3327,45 +3858,6 @@ new file mode 100644
 +      params: buildThreadRouteParams(scopeThreadRef(primary, threadId)),
 +    });
 +  };
-+  const closeSurfaces = (surfaces: readonly RightPanelSurface[]) => {
-+    if (!panelRef) return;
-+    useRightPanelStore.getState().closeSurfaces(
-+      panelRef,
-+      surfaces.map((surface) => surface.id),
-+    );
-+  };
-+  const toggleRightPanel = () => {
-+    if (!panelRef) return;
-+    if (rightPanelState.isOpen) {
-+      useRightPanelStore.getState().close(panelRef);
-+      return;
-+    }
-+    if (!panelSurface) return;
-+    useRightPanelStore.getState().show(panelRef);
-+  };
-+
-+  const onRightPanelKeyDown = useEffectEvent((event: KeyboardEvent) => {
-+    if (event.defaultPrevented || isCommandPaletteOpen() || panelSurface === null) return;
-+    const command = resolveShortcutCommand(event, keybindings, {
-+      context: { ...getShortcutContext(), rightPanelOpen: rightPanelState.isOpen },
-+    });
-+    if (command === "rightPanel.close" && !rightPanelState.isOpen) return;
-+    if (command !== "rightPanel.toggle" && command !== "rightPanel.close") return;
-+    if (isRightPanelShortcutBlockedByContextMenu(command)) return;
-+    if (document.querySelector(TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR) !== null) return;
-+    event.preventDefault();
-+    event.stopPropagation();
-+    if (event.repeat) return;
-+    if (command === "rightPanel.close") {
-+      if (!rightPanelTabsRef.current?.closeSelectedTabs()) closeSurfaces([panelSurface]);
-+    } else toggleRightPanel();
-+  });
-+
-+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to the document right panel shortcut
-+  useEffect(() => {
-+    document.addEventListener("keydown", onRightPanelKeyDown);
-+    return () => document.removeEventListener("keydown", onRightPanelKeyDown);
-+  }, []);
 +
 +  const checkouts = useProjects().filter(
 +    (p) => p.environmentId === primary && !p.isScratch && !p.archivedAt,
@@ -3383,8 +3875,7 @@ new file mode 100644
 +    return { ...icon, key, candidates, fallbackProjects: groupIconFallbacks(candidates, icon) };
 +  });
 +  const [filter, setFilter] = useLocalStorage(`stoke.projectFilter.${primary}`, "", Schema.String);
-+  const [view, setView] = useLocalStorage("stoke.view", "board", Schema.Literals(["inbox", "board"]));
-+  const board = view === "board";
++  const [settingsOpen, setSettingsOpen] = useState(false);
 +  const selected = projects.find((p) => p.key === filter);
 +  const projectName = (p: (typeof projects)[number]) =>
 +    p.repositoryIdentity?.displayName ?? p.title;
@@ -3402,7 +3893,7 @@ new file mode 100644
 +        order.transfer?.status === "recovering",
 +    ),
 +  );
-+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Refresh the external archive while the inbox is visible.
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Refresh the external archive while Stoke is visible.
 +  useEffect(() => {
 +    const update = () => {
 +      if (!document.hidden) refresh();
@@ -3431,164 +3922,125 @@ new file mode 100644
 +    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
 +    .filter(
 +      (o) =>
-+        (board || !o.backlog) &&
-+        (!term ||
-+          [
-+            `#${o.id}`,
-+            o.projectName,
-+            o.report?.title,
-+            o.report?.evidence,
-+            o.brief?.issue,
-+            o.brief?.fix,
-+            o.brief?.verification,
-+            ...issueAttachments(o).map((a) => a.caption),
-+            o.experimentReason,
-+            ...(o.acceptance ?? []),
-+            ...(o.acceptanceEvidence ?? []),
-+            ...(o.report?.files ?? []),
-+            o.title,
-+            o.description,
-+            o.reason,
-+            o.transfer?.message,
-+            o.pullRequest?.url,
-+            o.pullRequest?.message,
-+            ...o.commits,
-+            ...o.reports.map((r) => r.model + " " + r.summary),
-+          ]
-+            .join(" ")
-+            .toLowerCase()
-+            .includes(term)),
++        !term ||
++        [
++          `#${o.id}`,
++          o.projectName,
++          o.report?.title,
++          o.report?.evidence,
++          o.brief?.issue,
++          o.brief?.fix,
++          o.brief?.verification,
++          ...issueAttachments(o).map((a) => a.caption),
++          o.experimentReason,
++          ...(o.acceptance ?? []),
++          ...(o.acceptanceEvidence ?? []),
++          ...(o.report?.files ?? []),
++          o.title,
++          o.description,
++          o.reason,
++          o.transfer?.message,
++          o.pullRequest?.url,
++          o.pullRequest?.message,
++          ...o.commits,
++          ...o.reports.map((r) => r.model + " " + r.summary),
++        ]
++          .join(" ")
++          .toLowerCase()
++          .includes(term),
 +    );
-+  const unfinished = (issue: Issue) =>
-+    issue.boardStage
-+      ? issue.boardStage !== "done"
-+      : issue.transfer
-+        ? issue.transfer.status !== "applied"
-+        : issue.failed || issue.active || issue.waitingForInput;
-+  const sideChatParentPanel: SideChatParentPanel | null =
-+    renderedSurface && panelRef
-+      ? {
-+          hostRef: panelRef,
-+          openToolDiff: () => openInMainView(renderedSurface.threadId),
-+          runShellCommand: () => openInMainView(renderedSurface.threadId),
-+        }
-+      : null;
 +
 +  return (
-+    <SideThreadContext value={{ activeThreadId, openThread: openSideThread }}>
-+      <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background text-foreground">
-+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-+          <WorkspacePageHeader
-+            electron={isElectron}
-+            reserveNativeControls={!rightPanelState.isOpen}
-+            className="relative bg-background"
-+          >
-+            <div className="min-w-0 flex-1" />
-+            <div
-+              className="flex items-center gap-1 [-webkit-app-region:no-drag]"
-+              data-workspace-titlebar-controls
-+            >
-+              <PanelLayoutControls
-+                showTerminalControl={false}
-+                showThreadPanelControl={false}
-+                terminalAvailable={false}
-+                terminalOpen={false}
-+                terminalShortcutLabel={null}
-+                threadPanelOpen={false}
-+                threadPanelPresentation="inline"
-+                threadPanelShortcutLabel={null}
-+                onToggleThreadPanel={() => undefined}
-+                rightPanelAvailable={panelSurface !== null}
-+                rightPanelOpen={rightPanelState.isOpen}
-+                rightPanelShortcutLabel={shortcutLabelForCommand(keybindings, "rightPanel.toggle")}
-+                rightPanelUnavailableLabel={gt`Open a thread to show the side panel`}
-+                onToggleTerminal={() => undefined}
-+                onToggleRightPanel={toggleRightPanel}
-+              />
-+            </div>
-+          </WorkspacePageHeader>
-+          <section className="scrollbar-gutter-both min-h-0 min-w-0 flex-1 overflow-y-auto">
-+            <div
-+              className={cn(
-+                "mx-auto flex w-full flex-col px-4 pt-5 pb-16 sm:px-8 sm:pt-8",
-+                board ? "max-w-screen-2xl gap-4" : "max-w-4xl gap-7",
-+              )}
-+            >
-+        <header className="flex flex-wrap items-center gap-3">
-+          <div className="me-auto min-w-0">
-+            <h1 className="sr-only">{board ? <T>Board</T> : <T>Inbox</T>}</h1>
-+            <ToggleGroup
-+              aria-label={gt`Stoke view`}
-+              value={[view]}
-+              onValueChange={(next) => {
-+                if (next[0] === "inbox" || next[0] === "board") setView(next[0]);
-+              }}
-+            >
-+              <Toggle value="inbox">
-+                <InboxIcon />
-+                <T>Inbox</T>
-+              </Toggle>
-+              <Toggle value="board">
-+                <KanbanIcon />
-+                <T>Board</T>
-+              </Toggle>
-+            </ToggleGroup>
-+          </div>
-+          <Menu>
-+            <MenuTrigger render={<Button variant="outline" size="sm" />}>
-+              {selected ? (
-+                <>
-+                  <ProjectFavicon
-+                    project={selected}
-+                    fallbackProjects={selected.fallbackProjects}
-+                    className="size-4"
-+                  />
-+                  <span className="max-w-40 truncate">{projectName(selected)}</span>
-+                </>
-+              ) : (
-+                <T>All projects</T>
-+              )}
-+              <ChevronDownIcon />
-+            </MenuTrigger>
-+            <MenuPopup align="start">
-+              <MenuItem onClick={() => setFilter("")}>
-+                <T>All projects</T>
-+              </MenuItem>
-+              <MenuSeparator />
-+              {projects.map((p) => (
-+                <MenuItem key={p.key} onClick={() => setFilter(p.key)}>
-+                  <ProjectFavicon
-+                    project={p}
-+                    fallbackProjects={p.fallbackProjects}
-+                    className="size-4"
-+                  />
-+                  {projectName(p)}
++    <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background text-foreground">
++      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
++        <WorkspacePageHeader
++          electron={isElectron}
++          reserveNativeControls
++          className="relative border-b border-border bg-background"
++        >
++          <div className="flex min-w-0 items-center gap-3 [-webkit-app-region:no-drag]">
++            <WorkspaceBreadcrumb ariaLabel={gt`Stoke breadcrumb`}>
++              <WorkspaceBreadcrumbItem current>
++                <h1 className="truncate">
++                  <WorkspaceBreadcrumbText>
++                    <T>Stoke</T>
++                  </WorkspaceBreadcrumbText>
++                </h1>
++              </WorkspaceBreadcrumbItem>
++            </WorkspaceBreadcrumb>
++            <Menu>
++              <MenuTrigger render={<Button variant="ghost" size="sm" />}>
++                {selected ? (
++                  <>
++                    <ProjectFavicon
++                      project={selected}
++                      fallbackProjects={selected.fallbackProjects}
++                      className="size-3.5"
++                    />
++                    <span className="max-w-36 truncate">{projectName(selected)}</span>
++                  </>
++                ) : (
++                  <T>All projects</T>
++                )}
++                <ChevronDownIcon />
++              </MenuTrigger>
++              <MenuPopup align="start">
++                <MenuItem onClick={() => setFilter("")}>
++                  <T>All projects</T>
 +                </MenuItem>
-+              ))}
-+            </MenuPopup>
-+          </Menu>
-+          {!error && (
-+            <ApplyAll key={JSON.stringify([filter, term])} issues={issues} refresh={refresh} />
-+          )}
-+          <div className="flex min-w-0 items-center gap-2">
-+            <div className="w-48 max-w-full">
++                <MenuSeparator />
++                {projects.map((p) => (
++                  <MenuItem key={p.key} onClick={() => setFilter(p.key)}>
++                    <ProjectFavicon
++                      project={p}
++                      fallbackProjects={p.fallbackProjects}
++                      className="size-4"
++                    />
++                    {projectName(p)}
++                  </MenuItem>
++                ))}
++              </MenuPopup>
++            </Menu>
++            {!error && (
++              <ApplyAll key={JSON.stringify([filter, term])} issues={issues} refresh={refresh} />
++            )}
++          </div>
++          <div className="min-w-0 flex-1" />
++          <div
++            className="flex items-center gap-1.5 [-webkit-app-region:no-drag]"
++            data-workspace-titlebar-controls
++          >
++            <div className="hidden w-44 sm:block">
 +              <InputGroup>
 +                <InputGroupAddon>
 +                  <SearchIcon />
 +                </InputGroupAddon>
 +                <InputGroupInput
 +                  type="search"
-+                  placeholder={gt`Search issues`}
++                  size="sm"
++                  placeholder={gt`Search`}
 +                  aria-label={gt`Search issues`}
 +                  value={query}
 +                  onValueChange={setQuery}
 +                />
 +              </InputGroup>
 +            </div>
++            {sources.length > 0 && (
++              <Button
++                size="sm"
++                variant="ghost"
++                aria-label={gt`Project goal and schedule`}
++                onClick={() => setSettingsOpen(true)}
++              >
++                <SlidersHorizontalIcon />
++                <span className="hidden md:inline">
++                  <T>Settings</T>
++                </span>
++              </Button>
++            )}
 +            <Button
-+              size="icon"
-+              variant="outline"
-+              title={gt`Refresh`}
++              size="icon-sm"
++              variant="ghost"
 +              aria-label={gt`Refresh`}
 +              disabled={isPending}
 +              onClick={refresh}
@@ -3596,23 +4048,13 @@ new file mode 100644
 +              <RefreshIcon refreshing={isPending} />
 +            </Button>
 +          </div>
-+        </header>
-+        {selected && data && !error && !sources.length && (
-+          <EnableProject
-+            key={selected.key}
-+            token={data.token}
-+            repository={projectName(selected)}
-+            roots={[...new Set(selected.candidates.map((p) => p.workspaceRoot))]}
-+            refresh={refresh}
-+            refreshing={isPending}
-+          />
-+        )}
-+        {(!board || selected) &&
-+          sources.map(({ feed, project, projectName }) => (
-+            <AgentActivity key={feed.port} feed={feed} project={project} name={projectName} />
-+          ))}
++        </WorkspacePageHeader>
++
 +        {(error || unavailable.length > 0) && (
-+          <div role="alert" className="flex items-center gap-3 rounded-lg border p-4 text-sm">
++          <div
++            role="alert"
++            className="flex shrink-0 items-center gap-3 border-b border-border/60 bg-muted/20 px-4 py-2.5 text-xs"
++          >
 +            <CircleAlertIcon className="size-4 shrink-0 text-warning-foreground" />
 +            <span className="me-auto">
 +              {unavailable.length ? (
@@ -3621,140 +4063,130 @@ new file mode 100644
 +                <T>Cannot reach Stoke. Start the local project registry and retry.</T>
 +              )}
 +            </span>
-+            <Button size="sm" variant="outline" onClick={refresh}>
++            <Button size="xs" variant="outline" onClick={refresh}>
 +              <T>Retry</T>
 +            </Button>
 +          </div>
 +        )}
-+        {!data && !error && (
-+          <div
-+            role="status"
-+            className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground"
-+          >
-+            <Spinner />
-+            <T>Loading issues…</T>
-+          </div>
-+        )}
-+        {board && sources.length > 0 && (
++
++        {sources.length > 0 ? (
 +          <Board
 +            key={selected?.key ?? "all"}
 +            sources={sources.filter((s) => !s.result.offline)}
 +            issues={issues}
 +            refresh={refresh}
 +            filtered={Boolean(term)}
-+            activeThreadId={activeThreadId}
-+            onOpenThread={openSideThread}
 +            Status={IssueStatus}
-+            Details={IssueDetails}
++            onOpenThread={(rawId) => {
++              if (THREAD_ID_PATTERN.test(rawId)) openInMainView(ThreadId.make(rawId));
++            }}
++            renderImplementer={(issue, onClose) => {
++              if (!issue.threadId || !panelRef || !THREAD_ID_PATTERN.test(issue.threadId)) {
++                return null;
++              }
++              const threadId = ThreadId.make(issue.threadId);
++              const inlinePanel: SideChatParentPanel = {
++                hostRef: panelRef,
++                openToolDiff: () => openInMainView(threadId),
++                runShellCommand: () => openInMainView(threadId),
++              };
++              return (
++                <SideThreadPane
++                  key={threadId}
++                  parentRef={panelRef}
++                  surface={{ id: `thread:${threadId}`, kind: "thread", threadId }}
++                  parentPanel={inlinePanel}
++                  onClose={onClose}
++                  onOpenInMainView={() => openInMainView(threadId)}
++                />
++              );
++            }}
++            renderReviewer={(issue) => <InspectorReviewer issue={issue} />}
++            renderDiff={(issue) => <InspectorDiff issue={issue} />}
++            renderOverview={(issue) => <InspectorOverview issue={issue} />}
++            renderTransferActions={(issue) =>
++              !issue.experimentArchived && issue.transfer ? (
++                <ApplyFix
++                  key={issue.transfer.source + issue.transfer.status}
++                  issue={issue}
++                  transfer={issue.transfer}
++                />
++              ) : null
++            }
 +          />
-+        )}
-+        {(!board || !sources.length) &&
-+          data &&
-+          !error &&
-+          !issues.length &&
-+          !unavailable.length &&
-+          (!selected || sources.length > 0) && (
-+            <Empty size="compact">
-+              <EmptyHeader>
-+                <EmptyMedia>
-+                  <InboxIcon className="size-6 text-muted-foreground" />
-+                </EmptyMedia>
-+                <EmptyTitle>{term ? <T>No matching issues</T> : <T>No results yet</T>}</EmptyTitle>
-+                {term ? (
-+                  <Button size="sm" variant="outline" onClick={() => setQuery("")}>
-+                    <T>Clear search</T>
-+                  </Button>
-+                ) : (
-+                  <EmptyDescription>
-+                    {sources.length ? (
-+                      <T>Results appear here when an agent finishes a task.</T>
-+                    ) : (
++        ) : (
++          <section className="scrollbar-gutter-both min-h-0 min-w-0 flex-1 overflow-y-auto">
++            <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 px-4 pt-5 pb-16 sm:px-8 sm:pt-7">
++              {selected && data && !error && !sources.length && (
++                <EnableProject
++                  key={selected.key}
++                  token={data.token}
++                  repository={projectName(selected)}
++                  roots={[...new Set(selected.candidates.map((p) => p.workspaceRoot))]}
++                  refresh={refresh}
++                  refreshing={isPending}
++                />
++              )}
++              {!data && !error && (
++                <div
++                  role="status"
++                  className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground"
++                >
++                  <Spinner />
++                  <T>Loading Stoke…</T>
++                </div>
++              )}
++              {data && !error && !unavailable.length && !selected && (
++                <Empty size="compact">
++                  <EmptyHeader>
++                    <EmptyMedia>
++                      <SlidersHorizontalIcon className="size-6 text-muted-foreground" />
++                    </EmptyMedia>
++                    <EmptyTitle>
++                      <T>No projects enabled</T>
++                    </EmptyTitle>
++                    <EmptyDescription>
 +                      <T>Choose a project above to set a goal and enable Stoke.</T>
-+                    )}
-+                  </EmptyDescription>
-+                )}
-+              </EmptyHeader>
-+            </Empty>
-+          )}
-+        {!board && (
-+          <>
-+            <Issues items={issues.filter(unfinished)} attention />
-+            <Issues items={issues.filter((issue) => !unfinished(issue))} attention={false} />
-+          </>
-+        )}
++                    </EmptyDescription>
++                  </EmptyHeader>
++                </Empty>
++              )}
 +            </div>
 +          </section>
-+        </div>
-+        {presence.present && renderedSurface && panelRef && primary && sideChatParentPanel ? (
-+          <RightPanelTabs
-+            ref={rightPanelTabsRef}
-+            mode="inline"
-+            open={rightPanelState.isOpen}
-+            keybindings={keybindings}
-+            getShortcutContext={getShortcutContext}
-+            widthStorageKey="t3code:stoke-panel-width"
-+            defaultWidth={typeof window === "undefined" ? 560 : Math.floor(window.innerWidth * 0.45)}
-+            surfaces={presence.value?.surfaces ?? []}
-+            environmentId={primary}
-+            activeSurfaceId={renderedSurface.id}
-+            pendingSurfaceIds={EMPTY_SET}
-+            previewSessions={EMPTY_RECORD}
-+            desktopByTabId={EMPTY_RECORD}
-+            terminalLabelsById={EMPTY_MAP}
-+            onActivate={(surface) =>
-+              useRightPanelStore.getState().activateSurface(panelRef, surface.id)
-+            }
-+            onCloseSurface={(surface) => closeSurfaces([surface])}
-+            onCloseSelectedSurfaces={closeSurfaces}
-+            onCloseOtherSurfaces={(surface) =>
-+              useRightPanelStore.getState().closeOtherSurfaces(panelRef, surface.id)
-+            }
-+            onCloseSurfacesToRight={(surface) =>
-+              useRightPanelStore.getState().closeSurfacesToRight(panelRef, surface.id)
-+            }
-+            onCloseAllSurfaces={() => useRightPanelStore.getState().closeAllSurfaces(panelRef)}
-+            onMoveSurfaces={(surfaceIds, targetId) =>
-+              useRightPanelStore.getState().moveSurfaces(panelRef, surfaceIds, targetId)
-+            }
-+            onOpenInMainView={(surface) => {
-+              if (surface.kind === "thread") openInMainView(surface.threadId);
-+            }}
-+            onCopyFilePath={() => undefined}
-+            onAddBrowser={() => undefined}
-+            onAddBrowserInProfile={() => undefined}
-+            onAddTerminal={() => undefined}
-+            onAddDiff={() => undefined}
-+            onAddFiles={() => undefined}
-+            onAddPullRequest={() => undefined}
-+            onAddPullRequests={() => undefined}
-+            onAddDevice={() => undefined}
-+            browserAvailable={false}
-+            terminalAvailable={false}
-+            diffAvailable={false}
-+            filesAvailable={false}
-+            pullRequestAvailable={false}
-+            pullRequestsAvailable={false}
-+            deviceAvailable={false}
-+          >
-+            <SideThreadPane
-+              key={renderedSurface.id}
-+              parentRef={panelRef}
-+              surface={renderedSurface}
-+              parentPanel={sideChatParentPanel}
-+              onClose={() => closeSurfaces([renderedSurface])}
-+              onOpenInMainView={() => openInMainView(renderedSurface.threadId)}
-+            />
-+          </RightPanelTabs>
-+        ) : null}
++        )}
 +      </div>
-+    </SideThreadContext>
++
++      {settingsOpen && (
++        <Dialog open onOpenChange={setSettingsOpen}>
++          <DialogPopup className="sm:max-w-xl">
++            <DialogHeader>
++              <DialogTitle>
++                <T>Project settings &amp; schedule</T>
++              </DialogTitle>
++            </DialogHeader>
++            <DialogPanel>
++              <div className="space-y-3">
++                {sources.map(({ feed, project, projectName }) => (
++                  <AgentActivity
++                    key={feed.port}
++                    feed={feed}
++                    project={project}
++                    name={projectName}
++                  />
++                ))}
++              </div>
++            </DialogPanel>
++          </DialogPopup>
++        </Dialog>
++      )}
++    </div>
 +  );
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/history.ts b/apps/web/src/projectExtensions/stoke/history.ts
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/history.ts
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,323 @@
 +import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 +import * as Effect from "effect/Effect";
 +import { Atom } from "effect/reactivity";
@@ -3806,6 +4238,8 @@ new file mode 100644
 +  stage: Schema.String,
 +  actor: Schema.optional(Schema.String),
 +  startedAt: Schema.optional(Schema.String),
++  command: Schema.optional(Schema.String),
++  detail: Schema.optional(Schema.String),
 +});
 +export type LiveProgress = typeof LiveProgress.Type;
 +

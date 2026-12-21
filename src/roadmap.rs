@@ -234,11 +234,8 @@ mod tests {
     }
 
     #[test]
-    fn both_plans_preserve_work_and_gate_on_landed_commits() -> Result<()> {
-        for (src, expected) in [
-            (include_str!("../roadmaps/static/rust-roblox.json"), 13),
-            (include_str!("../roadmaps/static/ps2lift.json"), 10),
-        ] {
+    fn static_plan_preserves_work_and_gates_on_landed_commits() -> Result<()> {
+        for (src, expected) in [(include_str!("../roadmaps/static/example.json"), 2)] {
             let root = tempfile::tempdir()?;
             let plan: Plan = serde_json::from_str(src)?;
             let c = cfg(root.path(), &plan.project)?;

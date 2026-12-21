@@ -1,0 +1,42 @@
+{
+  "project": "org/example-app",
+  "outcome": "Ship a reliable CLI and runtime verified by automated integration tests.",
+  "chunks": [
+    {
+      "key": "core",
+      "milestone": "Foundations",
+      "title": "Implement core data model and validation",
+      "card": "report-existing-00",
+      "after": [],
+      "verify": "Unit tests verify valid inputs succeed and malformed inputs fail deterministically."
+    },
+    {
+      "key": "bindings",
+      "milestone": "Foundations",
+      "title": "Wire public API bindings to the core model",
+      "card": "report-existing-01",
+      "after": [
+        "core"
+      ],
+      "verify": "Integration tests confirm API bindings preserve types and propagate validation errors."
+    },
+    {
+      "key": "runtime",
+      "milestone": "Runtime",
+      "title": "Add isolated execution runner with timeout handling",
+      "after": [
+        "bindings"
+      ],
+      "verify": "Automated tests confirm completed runs return expected output and timed-out runs terminate cleanly."
+    },
+    {
+      "key": "cli",
+      "milestone": "Delivery",
+      "title": "Expose build and check subcommands in the CLI",
+      "after": [
+        "runtime"
+      ],
+      "verify": "End-to-end CLI tests verify exit codes and output artifacts against a fixture workspace."
+    }
+  ]
+}
