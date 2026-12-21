@@ -83,6 +83,17 @@ pub fn import(c: &Config, file: &Path) -> Result<()> {
     Ok(())
 }
 
+fn live_actor<'a>(stage: &str, model: &'a str) -> &'a str {
+    if !model.is_empty() {
+        return model;
+    }
+    match stage {
+        "review" => agents::CLAUDE,
+        "publishing" | "merge" | "merging" => "GitHub",
+        _ => "Stoke",
+    }
+}
+
 pub fn activity(c: &Config, db: &Db) -> V {
     let active: Vec<_> = db
         .active
@@ -98,6 +109,9 @@ pub fn activity(c: &Config, db: &Db) -> V {
             {
                 a["threadId"] = id.clone();
             }
+            let stage = a["stage"].as_str().unwrap_or_default().to_owned();
+            let model = a["model"].as_str().unwrap_or_default().to_owned();
+            a["actor"] = live_actor(&stage, &model).into();
             a
         })
         .collect();
@@ -184,6 +198,27 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
     let active = db.active_for(i.id());
     let waiting = board::waiting_for(db, i);
     board::annotate(i, active, &waiting, &mut o);
+    if let Some(a) = active {
+        let stage = a["stage"].as_str().unwrap_or_default();
+        let model = a["model"].as_str().unwrap_or_default();
+        let mut live = json!({
+            "stage": stage,
+            "actor": live_actor(stage, model),
+        });
+        if let Some(started) = a["startedAt"].as_str() {
+            live["startedAt"] = started.into();
+        }
+        o["live"] = live;
+    } else if i.stage == Stage::Ready
+        && c.auto_merge
+        && i.publish_to == c.auto_pr
+        && i.order["pullRequest"]["status"] != "blocked"
+    {
+        o["live"] = json!({
+            "stage": if publish::busy(c, i) { "publishing" } else { "merging" },
+            "actor": "GitHub",
+        });
+    }
     if !waiting.is_empty() && !matches!(i.stage, Stage::Applied | Stage::Archived | Stage::Clear) {
         let names = waiting
             .iter()
@@ -1223,6 +1258,37 @@ mod tests {
         assert!(!root.path().join("media").join(&first_png).exists());
         assert!(!root.path().join("media").join(&first_mp4).exists());
         assert_eq!(fs::read(root.path().join("media").join(&second_png))?, png2);
+        Ok(())
+    }
+
+    #[test]
+    fn live_progress_tracks_stage_actor_and_preserves_started_at_within_stage() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let c: Config = serde_json::from_value(json!({
+            "repo":root.path(),"state":root.path(),"name":"demo","repository":"demo",
+            "port":3939,"branch":"main","minutes":30
+        }))?;
+        let mut db = c.read()?;
+        let item = Item::new("report-live", "Live card", "ev".into());
+        db.items.push(item.clone());
+        db.set_active(json!({"id":"report-live","title":"Live card","stage":"execute","model":"gemini-helium"}));
+        let first_started = db.active[0]["startedAt"]
+            .as_str()
+            .expect("startedAt set")
+            .to_owned();
+        // Refreshing same stage preserves startedAt.
+        db.set_active(json!({"id":"report-live","title":"Live card","stage":"execute","model":"gemini-helium","threadId":"t1"}));
+        assert_eq!(db.active[0]["startedAt"], first_started);
+        let v_exec = view(&c, &db, &db.items[0], "secret", "tip");
+        assert_eq!(v_exec["live"]["stage"], "execute");
+        assert_eq!(v_exec["live"]["actor"], "gemini-helium");
+        assert_eq!(v_exec["live"]["startedAt"], first_started);
+        // Changing stage infers actor ("Stoke" for testing) and stamps startedAt.
+        db.set_active(json!({"id":"report-live","title":"Live card","stage":"testing","model":""}));
+        let v_test = view(&c, &db, &db.items[0], "secret", "tip");
+        assert_eq!(v_test["live"]["stage"], "testing");
+        assert_eq!(v_test["live"]["actor"], "Stoke");
+        assert!(v_test["live"]["startedAt"].is_string());
         Ok(())
     }
 }

@@ -205,7 +205,20 @@ impl Db {
     fn active_for(&self, id: &str) -> Option<&V> {
         self.active.iter().find(|a| a["id"] == id)
     }
-    fn set_active(&mut self, activity: V) {
+    fn set_active(&mut self, mut activity: V) {
+        let existing_start = self
+            .active
+            .iter()
+            .find(|a| a["id"] == activity["id"] && a["stage"] == activity["stage"])
+            .and_then(|a| a["startedAt"].as_str())
+            .map(str::to_owned);
+        if activity.get("startedAt").and_then(V::as_str).is_none() {
+            if let Some(started) = existing_start {
+                activity["startedAt"] = started.into();
+            } else {
+                activity["startedAt"] = json!(Utc::now());
+            }
+        }
         if let Some(a) = self.active.iter_mut().find(|a| a["id"] == activity["id"]) {
             *a = activity;
         } else {

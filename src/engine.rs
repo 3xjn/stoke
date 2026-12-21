@@ -291,7 +291,7 @@ fn discover_with(
 ) -> Result<()> {
     let activity = |model: &str| {
         json!({
-            "id":"schedule","title":"Looking for new work","stage":"schedule","model":model
+            "id":"schedule","title":"Looking for new work","stage":"schedule","model":model,"startedAt":Utc::now()
         })
     };
     // A blocker may name a tool present only in the owner's unpublished branch.

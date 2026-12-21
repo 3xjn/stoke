@@ -474,7 +474,7 @@ diff --git a/apps/web/src/projectExtensions/stoke/Board.tsx b/apps/web/src/proje
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/Board.tsx
-@@ -0,0 +1,819 @@
+@@ -0,0 +1,1043 @@
 +import { T, useGT, useMessages } from "gt-react";
 +import {
 +  ArrowUpIcon,
@@ -488,7 +488,7 @@ new file mode 100644
 +  PlusIcon,
 +  Undo2Icon,
 +} from "lucide-react";
-+import { useState, type ComponentType } from "react";
++import { useEffect, useState, type ComponentType } from "react";
 +import { ExpandedImageDialog } from "~/components/chat/ExpandedImageDialog";
 +import { ProjectFavicon } from "~/components/ProjectFavicon";
 +import { Badge } from "~/components/ui/badge";
@@ -515,6 +515,7 @@ new file mode 100644
 +  mediaUrl,
 +  type CardAttachment,
 +  type Issue,
++  type LiveProgress,
 +} from "./history";
 +import type { InboxIssue } from "./StokeInbox";
 +
@@ -559,15 +560,18 @@ new file mode 100644
 +  return card.report?.title ?? (card.manualCard ? card.title : issueTitle(card.title));
 +}
 +
-+type ModelKind = "neon" | "helium" | "opus" | "sonnet" | "astra";
++type ModelKind = "neon" | "helium" | "opus" | "sonnet" | "astra" | "stoke" | "github";
 +
-+function shortModel(name: string): ModelKind | undefined {
++export function shortActor(name: string | undefined): ModelKind | undefined {
++  if (!name) return undefined;
 +  const lower = name.toLowerCase();
 +  if (lower.includes("neon")) return "neon";
 +  if (lower.includes("helium")) return "helium";
 +  if (lower.includes("opus")) return "opus";
 +  if (lower.includes("sonnet")) return "sonnet";
 +  if (lower.includes("astra")) return "astra";
++  if (lower.includes("github")) return "github";
++  if (lower.includes("stoke")) return "stoke";
 +  return undefined;
 +}
 +
@@ -577,15 +581,15 @@ new file mode 100644
 +  for (let i = card.reports.length - 1; i >= 0; i -= 1) {
 +    const report = card.reports[i];
 +    if (report?.skill === "execute") {
-+      const label = shortModel(report.model);
++      const label = shortActor(report.model);
 +      if (label) return label;
 +    }
 +  }
 +  return undefined;
 +}
 +
-+function ModelName({ model }: { model: ModelKind }) {
-+  switch (model) {
++export function ActorName({ actor }: { actor: ModelKind }) {
++  switch (actor) {
 +    case "neon":
 +      return <T>Neon</T>;
 +    case "helium":
@@ -596,7 +600,211 @@ new file mode 100644
 +      return <T>Sonnet</T>;
 +    case "astra":
 +      return <T>Astra</T>;
++    case "stoke":
++      return <T>Stoke</T>;
++    case "github":
++      return <T>GitHub</T>;
 +  }
++}
++
++export function useNowSecond(enabled: boolean) {
++  const [now, setNow] = useState(() => Date.now());
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Tick live elapsed timers once per second while active runs are visible.
++  useEffect(() => {
++    if (!enabled) return;
++    const timer = window.setInterval(() => setNow(Date.now()), 1000);
++    return () => window.clearInterval(timer);
++  }, [enabled]);
++  return now;
++}
++
++export function formatElapsed(startedAt: string | undefined, nowMs: number) {
++  if (!startedAt) return null;
++  const started = Date.parse(startedAt);
++  if (!Number.isFinite(started)) return null;
++  const totalSec = Math.max(0, Math.floor((nowMs - started) / 1000));
++  if (totalSec < 60) return `${totalSec}s`;
++  const totalMin = Math.floor(totalSec / 60);
++  const sec = totalSec % 60;
++  if (totalMin < 60) return `${totalMin}m ${String(sec).padStart(2, "0")}s`;
++  const hrs = Math.floor(totalMin / 60);
++  const min = totalMin % 60;
++  return `${hrs}h ${String(min).padStart(2, "0")}m`;
++}
++
++export function liveStageStep(stage: string): 0 | 1 | 2 | 3 {
++  switch (stage) {
++    case "testing":
++      return 1;
++    case "review":
++      return 2;
++    case "publishing":
++    case "merging":
++    case "merge":
++    case "apply":
++      return 3;
++    default:
++      return 0;
++  }
++}
++
++export function LiveStageVerb({ stage }: { stage: string }) {
++  switch (stage) {
++    case "execute":
++      return <T>Coding</T>;
++    case "repair":
++      return <T>Repairing</T>;
++    case "testing":
++      return <T>Testing</T>;
++    case "review":
++      return <T>Reviewing</T>;
++    case "publishing":
++      return <T>Opening PR</T>;
++    case "merging":
++    case "merge":
++      return <T>Merging PR</T>;
++    case "apply":
++      return <T>Applying</T>;
++    case "resolving":
++      return <T>Resolving</T>;
++    case "reconnecting":
++      return <T>Reconnecting</T>;
++    case "selecting checks":
++      return <T>Checking</T>;
++    case "investigating benchmark":
++      return <T>Diagnosing</T>;
++    case "schedule":
++      return <T>Planning</T>;
++    case "starting":
++      return <T>Starting</T>;
++    default:
++      return <T>Working</T>;
++  }
++}
++
++function LiveStepTracker({
++  live,
++  nowMs,
++  variant,
++}: {
++  live: LiveProgress;
++  nowMs: number;
++  variant: "card" | "detail";
++}) {
++  const gt = useGT();
++  const step = liveStageStep(live.stage);
++  const actor = shortActor(live.actor);
++  const elapsed = formatElapsed(live.startedAt, nowMs);
++  const steps = [gt`Code`, gt`Test`, gt`Review`, gt`Merge`] as const;
++
++  if (variant === "card") {
++    return (
++      <div className="space-y-1.5 pt-0.5">
++        <div
++          aria-hidden
++          className="grid grid-cols-4 gap-1"
++        >
++          {steps.map((label, idx) => (
++            <span
++              key={label}
++              className={cn(
++                "h-1 rounded-full transition-colors",
++                idx < step
++                  ? "bg-success/80"
++                  : idx === step
++                    ? "bg-info motion-safe:animate-pulse"
++                    : "bg-muted",
++              )}
++            />
++          ))}
++        </div>
++        <div className="flex items-center justify-between gap-2 text-2xs leading-4">
++          <span className="flex min-w-0 items-center gap-1.5 truncate">
++            <span
++              aria-hidden
++              className="size-1.5 shrink-0 rounded-full bg-info motion-safe:animate-pulse"
++            />
++            {actor && (
++              <>
++                <span className="font-medium text-foreground">
++                  <ActorName actor={actor} />
++                </span>
++                <span aria-hidden className="text-muted-foreground/60">
++                  ·
++                </span>
++              </>
++            )}
++            <span className="truncate text-muted-foreground">
++              <LiveStageVerb stage={live.stage} />
++            </span>
++          </span>
++          {elapsed && (
++            <span className="shrink-0 font-mono text-2xs text-muted-foreground tabular-nums">
++              {elapsed}
++            </span>
++          )}
++        </div>
++      </div>
++    );
++  }
++
++  return (
++    <div className="space-y-2 rounded-lg border bg-muted/20 p-3">
++      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
++        <span className="flex items-center gap-1.5">
++          <span
++            aria-hidden
++            className="size-2 shrink-0 rounded-full bg-info motion-safe:animate-pulse"
++          />
++          {actor && (
++            <>
++              <span className="font-medium text-foreground">
++                <ActorName actor={actor} />
++              </span>
++              <span aria-hidden className="text-muted-foreground/60">
++                ·
++              </span>
++            </>
++          )}
++          <span className="text-foreground">
++            <LiveStageVerb stage={live.stage} />
++          </span>
++        </span>
++        <span className="flex items-center gap-2 text-muted-foreground tabular-nums">
++          <span>{gt`Step ${step + 1} of 4`}</span>
++          {elapsed && <span className="font-mono">{elapsed}</span>}
++        </span>
++      </div>
++      <div className="grid grid-cols-4 gap-1.5">
++        {steps.map((label, idx) => (
++          <div key={label} className="space-y-1">
++            <div
++              className={cn(
++                "h-1.5 rounded-full transition-colors",
++                idx < step
++                  ? "bg-success/80"
++                  : idx === step
++                    ? "bg-info motion-safe:animate-pulse"
++                    : "bg-muted",
++              )}
++            />
++            <span
++              className={cn(
++                "block text-3xs leading-none",
++                idx === step
++                  ? "font-medium text-foreground"
++                  : idx < step
++                    ? "text-success-foreground"
++                    : "text-muted-foreground",
++              )}
++            >
++              {label}
++            </span>
++          </div>
++        ))}
++      </div>
++    </div>
++  );
 +}
 +
 +function isVideoAttachment(attachment: CardAttachment) {
@@ -1085,6 +1293,8 @@ new file mode 100644
 +  const gt = useGT();
 +  const [create, setCreate] = useState<Source>();
 +  const [selected, setSelected] = useState<string>();
++  const hasLiveTimers = issues.some((card) => Boolean(card.live?.startedAt));
++  const nowMs = useNowSecond(hasLiveTimers);
 +  const key = (card: InboxIssue) => `${card.feed.port}:${card.id}`;
 +  const current = issues.find((card) => key(card) === selected);
 +  const lanes = [
@@ -1152,10 +1362,13 @@ new file mode 100644
 +              </h2>
 +              {cards.map((card) => {
 +                const model = cardModel(card);
++                const live = stage === "working" ? (card.live ?? null) : null;
 +                const attachments = issueAttachments(card);
 +                const blurb =
-+                  attachments.length === 0 ? (card.brief?.fix ?? card.measurement) : undefined;
-+                const statusNode = card.waitingFor?.length ? (
++                  !live && attachments.length === 0
++                    ? (card.brief?.fix ?? card.measurement)
++                    : undefined;
++                const statusNode = live ? null : card.waitingFor?.length ? (
 +                  <Status issue={card} />
 +                ) : card.backlog ? (
 +                  card.priority ? (
@@ -1192,22 +1405,29 @@ new file mode 100644
 +                    >
 +                      <div className="flex items-center justify-between gap-2">
 +                        <ProjectLabel source={card} />
-+                        {model && (
-+                          <span
-+                            className={cn(
-+                              "shrink-0 rounded-sm px-1.5 py-0.5 text-3xs leading-none font-medium",
-+                              model === "neon"
-+                                ? "bg-info/15 text-info-foreground"
-+                                : "bg-muted text-muted-foreground",
-+                            )}
-+                          >
-+                            <ModelName model={model} />
++                        {live ? (
++                          <span className="shrink-0 font-mono text-3xs leading-none text-muted-foreground tabular-nums">
++                            {`${liveStageStep(live.stage) + 1}/4`}
 +                          </span>
++                        ) : (
++                          model && (
++                            <span
++                              className={cn(
++                                "shrink-0 rounded-sm px-1.5 py-0.5 text-3xs leading-none font-medium",
++                                model === "neon"
++                                  ? "bg-info/15 text-info-foreground"
++                                  : "bg-muted text-muted-foreground",
++                              )}
++                            >
++                              <ActorName actor={model} />
++                            </span>
++                          )
 +                        )}
 +                      </div>
 +                      <span className="block text-sm leading-5 font-medium wrap-anywhere">
 +                        {cardTitle(card)}
 +                      </span>
++                      {live && <LiveStepTracker live={live} nowMs={nowMs} variant="card" />}
 +                      {attachments.length > 0 && (
 +                        <CardAttachments
 +                          port={card.feed.port}
@@ -1276,7 +1496,11 @@ new file mode 100644
 +            </DialogHeader>
 +            {current && (
 +              <DialogPanel>
-+                {!current.manualCard && <Status issue={current} />}
++                {current.live ? (
++                  <LiveStepTracker live={current.live} nowMs={nowMs} variant="detail" />
++                ) : (
++                  !current.manualCard && <Status issue={current} />
++                )}
 +                <Details issue={current} compact onOpenThread={close} onDismissed={close} />
 +              </DialogPanel>
 +            )}
@@ -1298,7 +1522,7 @@ diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,2141 @@
+@@ -0,0 +1,2172 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -1367,7 +1591,15 @@ new file mode 100644
 +import { Button } from "~/components/ui/button";
 +import { Textarea } from "~/components/ui/textarea";
 +import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
-+import { Board, CardAttachments } from "./Board";
++import {
++  ActorName,
++  Board,
++  CardAttachments,
++  formatElapsed,
++  LiveStageVerb,
++  shortActor,
++  useNowSecond,
++} from "./Board";
 +import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "~/components/ui/collapsible";
 +import {
 +  Empty,
@@ -2640,6 +2872,7 @@ new file mode 100644
 +  const sideThread = useContext(SideThreadContext);
 +  const run = data?.active.find((task) => task.stage !== "schedule") ?? data?.active[0];
 +  const runThreadRef = useLocalThreadRef(run?.threadId);
++  const nowMs = useNowSecond(Boolean(run?.startedAt));
 +  if (error)
 +    return (
 +      <div
@@ -2698,6 +2931,9 @@ new file mode 100644
 +  const headline = taskTitle ?? (run ? label : (scan ?? label));
 +  const runThreadId = run?.threadId;
 +  const watchingRun = runThreadId !== undefined && sideThread?.activeThreadId === runThreadId;
++  const runActor = shortActor(run?.actor || run?.model);
++  const runElapsed = formatElapsed(run?.startedAt, nowMs);
++  const extraRuns = data.active.filter((task) => task !== run && task.stage !== "schedule").length;
 +  return (
 +    <div className={cn("rounded-xl border", open && "bg-muted/20")}>
 +      <div className="flex min-w-0 items-center gap-2 rounded-xl pe-3 hover:bg-muted/40">
@@ -2723,6 +2959,7 @@ new file mode 100644
 +                  <T>Scanning</T>
 +                </span>
 +              )}
++              {extraRuns > 0 && <span>{gt`+${extraRuns} active`}</span>}
 +              {data.queued.length > 0 && <span>{gt`${data.queued.length} queued`}</span>}
 +              {headline !== label && (
 +                <span className="inline-flex items-center gap-1.5">
@@ -2734,7 +2971,25 @@ new file mode 100644
 +                        : "bg-muted-foreground/60",
 +                    )}
 +                  />
-+                  {label}
++                  {run && !paused && runActor && (
++                    <>
++                      <span className="font-medium text-foreground">
++                        <ActorName actor={runActor} />
++                      </span>
++                      <span aria-hidden className="text-muted-foreground/60">
++                        ·
++                      </span>
++                    </>
++                  )}
++                  {run && !paused ? <LiveStageVerb stage={run.stage} /> : label}
++                  {runElapsed && (
++                    <>
++                      <span aria-hidden className="text-muted-foreground/60">
++                        ·
++                      </span>
++                      <span className="font-mono tabular-nums">{runElapsed}</span>
++                    </>
++                  )}
 +                </span>
 +              )}
 +            </span>
@@ -3444,7 +3699,7 @@ diff --git a/apps/web/src/projectExtensions/stoke/history.ts b/apps/web/src/proj
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/history.ts
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,321 @@
 +import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 +import * as Effect from "effect/Effect";
 +import { Atom } from "effect/reactivity";
@@ -3491,6 +3746,13 @@ new file mode 100644
 +  caption: Schema.optional(Schema.NullOr(Schema.String)),
 +});
 +export type CardAttachment = typeof CardAttachment.Type;
++
++const LiveProgress = Schema.Struct({
++  stage: Schema.String,
++  actor: Schema.optional(Schema.String),
++  startedAt: Schema.optional(Schema.String),
++});
++export type LiveProgress = typeof LiveProgress.Type;
 +
 +const Order = Schema.Struct({
 +  boardStage: Schema.optional(Schema.Literals(["backlog", "working", "review", "done"])),
@@ -3547,6 +3809,7 @@ new file mode 100644
 +  ),
 +  preview: Schema.optional(Schema.NullOr(CardAttachment)),
 +  attachments: Schema.optional(Schema.Array(CardAttachment)),
++  live: Schema.optional(Schema.NullOr(LiveProgress)),
 +  wave: Schema.optional(
 +    Schema.NullOr(
 +      Schema.Struct({
@@ -3748,6 +4011,8 @@ new file mode 100644
 +      threadId: Schema.optional(Schema.String),
 +      stage: Schema.String,
 +      model: Schema.String,
++      actor: Schema.optional(Schema.String),
++      startedAt: Schema.optional(Schema.String),
 +    }),
 +  ),
 +  queued: Schema.Array(Schema.Struct(Task)),
