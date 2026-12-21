@@ -1,0 +1,230 @@
+{
+  "project": "3xjn/kiln",
+  "outcome": "Ship an original Rust bullet-hell demo through Kiln on Roblox, with deterministic replay and a fair Luau comparison.",
+  "chunks": [
+    {
+      "key": "extract",
+      "milestone": "Compiler and Roblox host",
+      "title": "Extract typed Rust gameplay functions for Kiln",
+      "card": "report-c6452fe2045a",
+      "after": [],
+      "verify": "Extract typed entry points from a Rust gameplay fixture and reject unsupported signatures."
+    },
+    {
+      "key": "arithmetic",
+      "milestone": "Compiler and Roblox host",
+      "title": "Compile Rust arithmetic and control flow to runnable Luau",
+      "card": "report-b8e2b643dcae",
+      "after": [
+        "extract"
+      ],
+      "verify": "Run emitted Luau on branching arithmetic cases and compare results to native Rust."
+    },
+    {
+      "key": "state",
+      "milestone": "Compiler and Roblox host",
+      "title": "Lower Rust game state, mutable slices and iterators into Kiln",
+      "card": "report-4859e41b2eb5",
+      "after": [
+        "arithmetic"
+      ],
+      "verify": "Mutate a slice through an iterator and assert matching final state on both runtimes."
+    },
+    {
+      "key": "contract",
+      "milestone": "Compiler and Roblox host",
+      "title": "Define a shared Roblox SDK contract for Kiln games",
+      "card": "report-5734938b0952",
+      "after": [],
+      "verify": "Verify import signatures and effect names against the shared SDK fixture."
+    },
+    {
+      "key": "host",
+      "milestone": "Compiler and Roblox host",
+      "title": "Run Kiln games with Roblox input, visuals and audio",
+      "card": "report-85bcacf5266d",
+      "after": [
+        "contract"
+      ],
+      "verify": "Drive fixed ticks and assert input, presentation and audio events in order."
+    },
+    {
+      "key": "package",
+      "milestone": "Compiler and Roblox host",
+      "title": "Package Kiln games for Roblox Studio with Rojo",
+      "card": "report-146aff1002ba",
+      "after": [
+        "host"
+      ],
+      "verify": "Build a Rojo package and check that runtime and generated modules resolve."
+    },
+    {
+      "key": "api",
+      "milestone": "Typed Rust SDK",
+      "title": "Define typed Rust ticks, input and vector values",
+      "after": [
+        "state",
+        "contract"
+      ],
+      "verify": "Compile a small Rust fixture using the contract types. Assert signed axes, button edges and vector operations across two ticks."
+    },
+    {
+      "key": "events",
+      "milestone": "Typed Rust SDK",
+      "title": "Record typed draw and audio events on the native host",
+      "after": [
+        "api"
+      ],
+      "verify": "Assert exact ordered draw and sound arguments for a seeded three-tick Rust fixture including a silent tick."
+    },
+    {
+      "key": "handles",
+      "milestone": "Typed Rust SDK",
+      "title": "Implement generation-checked entity handles",
+      "after": [
+        "api"
+      ],
+      "verify": "Test spawn, copy, despawn and slot reuse. A stale copy must fail and the replacement must remain live."
+    },
+    {
+      "key": "flow",
+      "milestone": "Typed Rust SDK",
+      "title": "Track handle ownership across branches and loops",
+      "after": [
+        "handles"
+      ],
+      "verify": "Compile paired regressions for swapped handles in a loop and stale aliases after a conditional despawn. Only the stale use should be diagnosed."
+    },
+    {
+      "key": "calls",
+      "milestone": "Typed Rust SDK",
+      "title": "Propagate lifetime effects across helper calls",
+      "after": [
+        "flow"
+      ],
+      "verify": "Test a helper killing a stored owner and one replacing it. Diagnose the dead draw and accept a valid draw after replacement."
+    },
+    {
+      "key": "imports",
+      "milestone": "Typed Rust SDK",
+      "title": "Map typed Rust SDK calls to Kiln imports",
+      "after": [
+        "api"
+      ],
+      "verify": "Check emitted imports against the shared contract and require an unsupported-call diagnostic for unknown teleport(e) without masking other compiler errors."
+    },
+    {
+      "key": "bindings",
+      "milestone": "Typed Rust SDK",
+      "title": "Expose the Roblox SDK to Rust through typed bindings",
+      "card": "report-1d6de15817ce",
+      "after": [
+        "calls",
+        "imports",
+        "events"
+      ],
+      "verify": "Integrate landed components and replay the same fixture on the native and Luau hosts. Preserve all original acceptance checks, including hot-loop boundaries."
+    },
+    {
+      "key": "trace",
+      "milestone": "Deterministic replay",
+      "title": "Define a seeded per-tick input and snapshot format",
+      "after": [
+        "api"
+      ],
+      "verify": "Round-trip a fixed trace with empty input, simultaneous buttons and a known RNG stream. Reject truncated ticks."
+    },
+    {
+      "key": "diff",
+      "milestone": "Deterministic replay",
+      "title": "Report the first divergent tick and field",
+      "after": [
+        "trace"
+      ],
+      "verify": "Mutate one event, RNG state and position in separate fixtures. Assert exact first mismatch and no mismatch for identical traces."
+    },
+    {
+      "key": "replay",
+      "milestone": "Deterministic replay",
+      "title": "Replay identical inputs through native Rust and Kiln Luau",
+      "card": "report-4c2744516433",
+      "after": [
+        "bindings",
+        "diff"
+      ],
+      "verify": "Execute native and emitted Luau on identical traces, comparing every tick and ordered event. Inject a mismatch to prove detection."
+    },
+    {
+      "key": "motion",
+      "milestone": "Playable demo",
+      "title": "Build fixed-step player movement and seeded projectile simulation",
+      "after": [
+        "state"
+      ],
+      "verify": "Test movement bounds, deterministic wave spawns, projectile expiry and identical state after replaying a seed without rendering."
+    },
+    {
+      "key": "collision",
+      "milestone": "Playable demo",
+      "title": "Add collision, score, defeat and deterministic restart",
+      "after": [
+        "motion"
+      ],
+      "verify": "Run a golden trace through a hit, score change, defeat and restart. Assert clean state and identical first wave."
+    },
+    {
+      "key": "present",
+      "milestone": "Playable demo",
+      "title": "Wire the simulation to SDK presentation and controls",
+      "after": [
+        "collision",
+        "bindings",
+        "host"
+      ],
+      "verify": "Drive scripted inputs and verify batched draw and sound events including defeat and restart without per-entity callbacks."
+    },
+    {
+      "key": "demo",
+      "milestone": "Playable demo",
+      "title": "Build a playable Rust bullet-hell game for Roblox through Kiln",
+      "card": "report-0d151e1b39f6",
+      "after": [
+        "package",
+        "replay",
+        "present"
+      ],
+      "verify": "Package the integrated demo. Confirm matching replay, then verify controls, visible waves, sound and restart in Studio before claiming playability."
+    },
+    {
+      "key": "baseline",
+      "milestone": "Roblox performance",
+      "title": "Implement the equivalent handwritten Luau simulation",
+      "after": [
+        "collision",
+        "trace"
+      ],
+      "verify": "Compare each native Rust tick against handwritten Luau for identical seeds, wave counts and player inputs. Fail on event divergence."
+    },
+    {
+      "key": "harness",
+      "milestone": "Roblox performance",
+      "title": "Build paired timing and correctness checks",
+      "after": [
+        "baseline",
+        "replay"
+      ],
+      "verify": "Test alternating order, warmup exclusion and N, 2N and 4N workloads. Reject divergent runs and verify median and tail calculations on known samples."
+    },
+    {
+      "key": "measure",
+      "milestone": "Roblox performance",
+      "title": "Measure the Rust demo against handwritten Luau on Roblox",
+      "card": "report-e3889fc09708",
+      "after": [
+        "demo",
+        "harness"
+      ],
+      "verify": "Capture Roblox timings with the same presenter, device and input. Report paired simulation and frame times at each workload with replay proof and uncertainty."
+    }
+  ]
+}

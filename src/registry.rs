@@ -141,10 +141,13 @@ impl Hub {
             branch,
             port,
             minutes: 30,
+            workers: default_workers(),
             state,
             available: settings::defaults(),
             auto_pr: None,
             auto_merge: false,
+            game_benchmark: None,
+            helium_execution: false,
             gemini_discovery: self.gemini,
             t3_bridge: self.bridge.clone(),
         };
@@ -244,6 +247,9 @@ impl Hub {
             }
         }
         stop.store(true, Ordering::Release);
+        for (_, w) in &extra {
+            let _ = fs::write(w.cfg.state.join("drain"), "");
+        }
         for w in main.into_iter().chain(extra.into_iter().map(|(_, w)| w)) {
             w.thread
                 .join()

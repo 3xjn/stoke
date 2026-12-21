@@ -1,34 +1,61 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 292" width="840" height="292" role="img" aria-labelledby="title desc">
   <title id="title">Example of a reviewed fix in Stoke</title>
-  <desc id="desc">In Atlas, Enter opened the wrong search result. A regression test passed after resetting the selection when the query changes.</desc>
+  <desc id="desc">In Atlas, Enter opened the wrong search result. After resetting the selection when the query changes, tests and independent review passed. Ready to apply with actions for Open thread, Diff, View PR, and Apply to Atlas.</desc>
   <rect width="840" height="292" rx="16" fill="#100e16"/>
-  <rect x="20.5" y="20.5" width="799" height="251" rx="12" stroke="#36313f" fill="#19171f"/>
+  <rect x="20.5" y="20.5" width="799" height="251" rx="12" fill="#19171f" stroke="#36313f"/>
   <g font-family="Segoe UI, Arial, sans-serif" font-size="15" fill="#f6f4fc">
-    <rect x="43" y="44" width="34" height="34" rx="9" fill="#382854"/>
-    <path d="M50 68l10-17 10 17-10-5z" fill="#cba5ff"/>
-    <text x="91" y="53" fill="#beb6cc" font-size="13">Atlas</text>
-    <text x="91" y="77" font-size="19" font-weight="600">Enter opens the wrong search result</text>
-    <rect x="653" y="48" width="124" height="26" rx="7" fill="#13352f"/>
-    <text x="715" y="66" text-anchor="middle" font-size="14" font-weight="600" fill="#64e4b6">Ready to apply</text>
-    <path d="M788 63l5-5 5 5" fill="none" stroke="#b6afc3" stroke-width="1.5"/>
-    <path d="M44 99h752M44 209h752" stroke="#332f3b"/>
+    <!-- Header -->
+    <rect x="44" y="44" width="36" height="36" rx="9" fill="#382854"/>
+    <path d="M52 69l10-17 10 17-10-5z" fill="#cba5ff"/>
+    <text x="93" y="54" fill="#beb6cc" font-size="13">Atlas</text>
+    <text x="132" y="54" fill="#6f677d" font-size="12">·</text>
+    <text x="143" y="54" fill="#9a92a8" font-family="Consolas, monospace" font-size="11.5">main</text>
+    <text x="93" y="77" font-size="19" font-weight="600">Enter opens the wrong search result</text>
+    <rect x="650.5" y="48.5" width="124" height="26" rx="7" fill="#13352f" stroke="#1f5248"/>
+    <text x="712.5" y="66" text-anchor="middle" font-size="13" font-weight="600" fill="#64e4b6">Ready to apply</text>
+    <path d="M787 64l5-5 5 5" fill="none" stroke="#b6afc3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Dividers -->
+    <path d="M44 100h752M44 209h752" stroke="#302b3a"/>
+
+    <!-- Brief rows -->
     <g fill="#b7b0c3" font-size="14">
-      <text x="44" y="128">Issue</text>
-      <text x="44" y="159">Fix</text>
-      <text x="44" y="190">Verification</text>
+      <text x="44" y="129">Issue</text>
+      <text x="44" y="160">Fix</text>
+      <text x="44" y="191">Verification</text>
     </g>
-    <text x="165" y="128">After a new search, Enter still opens the second match.</text>
-    <text x="165" y="159">Select the first match whenever the query changes.</text>
-    <path d="M166 184l4 4 8-9m117 5 4 4 8-9" fill="none" stroke="#64e4b6" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/>
-    <text x="185" y="190">Tests passed</text>
-    <text x="314" y="190">Reviewed</text>
-    <g font-size="14" font-weight="600" text-anchor="middle">
-      <rect x="44" y="223" width="123" height="33" rx="7" fill="#29252f" stroke="#423d4a"/>
-      <text x="105" y="245">Open thread</text>
-      <rect x="176" y="223" width="61" height="33" rx="7" fill="#29252f" stroke="#423d4a"/>
-      <text x="206" y="245">Diff</text>
+    <text x="165" y="129" font-size="14.5">After a new search, Enter still opens the second match.</text>
+    <text x="165" y="160" font-size="14.5">Select the first match whenever the query changes.</text>
+    <path d="M166 185l4 4 8-9" fill="none" stroke="#64e4b6" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/>
+    <text x="185" y="191" font-size="14">Tests passed</text>
+    <path d="M295 185l4 4 8-9" fill="none" stroke="#64e4b6" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/>
+    <text x="314" y="191" font-size="14">Reviewed</text>
+
+    <!-- Action row -->
+    <g font-size="13.5" font-weight="600">
+      <rect x="44.5" y="223.5" width="128" height="32" rx="7" fill="#29252f" stroke="#423d4a"/>
+      <g transform="translate(57, 233)" fill="none" stroke="#c9c2d6" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M1.5 2.5h10v7h-5.5l-3 2.5V9.5h-1.5z"/>
+      </g>
+      <text x="77" y="244.5">Open thread</text>
+
+      <rect x="181.5" y="223.5" width="76" height="32" rx="7" fill="#29252f" stroke="#423d4a"/>
+      <g transform="translate(194, 233)" fill="none" stroke="#c9c2d6" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M6.5 2v6M3.5 5h6M3.5 11h6"/>
+      </g>
+      <text x="213" y="244.5">Diff</text>
+
+      <rect x="266.5" y="223.5" width="98" height="32" rx="7" fill="#29252f" stroke="#423d4a"/>
+      <g transform="translate(279, 233)" fill="none" stroke="#c9c2d6" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="3" cy="3" r="1.5"/>
+        <circle cx="3" cy="10.5" r="1.5"/>
+        <circle cx="10" cy="10.5" r="1.5"/>
+        <path d="M3 4.5v4.5M4.5 3h3a2.5 2.5 0 0 1 2.5 2.5V9"/>
+      </g>
+      <text x="299" y="244.5">View PR</text>
+
       <rect x="664" y="223" width="132" height="33" rx="7" fill="#d4b6ff"/>
-      <text x="730" y="245" fill="#211031">Apply to Atlas</text>
+      <text x="730" y="244.5" text-anchor="middle" fill="#211031">Apply to Atlas</text>
     </g>
   </g>
 </svg>

@@ -79,7 +79,7 @@ local function timed(module, case)
 end
 
 local function measure(before, after, case, name, runTimed)
-    local ratios, wins = {}, 0
+    local ratios, wins, losses = {}, 0, 0
     local _, expected = runTimed(before, case)
     runTimed(after, case)
     for round = 1, 15 do
@@ -90,11 +90,11 @@ local function measure(before, after, case, name, runTimed)
             assert(equal(checksum, expected) and us > 0, name .. " invalid timing sample")
             if original then base += us else candidate += us end
         end
-        if candidate < base then wins += 1 end
+        if candidate < base then wins += 1 elseif candidate > base then losses += 1 end
         table.insert(ratios, candidate / base)
     end
     table.sort(ratios)
-    return {name = name, ratio = ratios[8], wins = wins}
+    return {name = name, ratio = ratios[8], wins = wins, losses = losses}
 end
 
 -- Separately reviewed, checked-in workloads share the same timing protocol.
@@ -104,6 +104,33 @@ if extra then
     local before, oldCode = load(1, extra)
     local after, newCode = load(2, extra)
     assert(#expected == 256, "Incomplete workload")
+    if process.args[3] == "diagnose" then
+        local changes = {}
+        for key, value in before do
+            if type(after[key]) ~= type(value) then table.insert(changes, "missing or changed " .. tostring(key)) end
+        end
+        for key in after do
+            if before[key] == nil then table.insert(changes, "added " .. tostring(key)) end
+        end
+        for i = 1, 256 do
+            assert(equal(before.tick(i), expected[i]), "Baseline disagrees with reference")
+            if not equal(after.tick(i), expected[i]) then
+                print(serde.encode("json", {mismatch = i, ["function"] = "tick"}))
+                return
+            end
+        end
+        local escape = type(before.escape_probe) == "function" and type(after.escape_probe) == "function"
+        if escape then
+            for i = 1, 256 do
+                if not equal(before.escape_probe(i), after.escape_probe(i)) then
+                    print(serde.encode("json", {mismatch = i, ["function"] = "escape_probe"}))
+                    return
+                end
+            end
+        end
+        print(serde.encode("json", {checked = 256, exports = changes, escape = escape}))
+        return
+    end
     for i = 1, 256 do
         assert(equal(before.tick(i), expected[i]) and equal(after.tick(i), expected[i]),
             `{extra} input {i} differs from the reference`)

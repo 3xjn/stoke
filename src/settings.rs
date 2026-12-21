@@ -114,22 +114,31 @@ impl Work {
 pub struct Policy {
     pub packages: Vec<String>,
     pub focus: String,
+    pub benchmark_repair: Option<String>,
+    pub game_benchmark: Option<PathBuf>,
+    pub wave_scope: Vec<String>,
 }
 impl Policy {
     pub fn new(focus: &str) -> Result<Self> {
         let packages = match focus {
-            "project" | "feature" => vec![],
+            "project" | "feature" | "lean" => vec![],
             "validation" => vec!["kiln-ir"],
             "performance" | "differential" => vec!["kiln-ir", "kiln-opt", "kiln-luau"],
             _ => anyhow::bail!("unknown validation policy: {focus}"),
         };
         Ok(Self {
             focus: focus.into(),
+            benchmark_repair: None,
+            game_benchmark: None,
+            wave_scope: vec![],
             packages: packages.into_iter().map(String::from).collect(),
         })
     }
     pub fn goal(&self) -> &'static str {
         match self.focus.as_str() {
+            "lean" => {
+                "Model semantics and prove transformations in Lean 4 under proofs/. Use for explicit formal proof tasks. No optimizer implementation changes."
+            }
             "feature" => {
                 "Deliver one useful, testable increment toward the project goal. Independent benchmark tooling and fixtures are welcome. Preserve existing benchmarks, tests, fixtures, build, CI and verification commands."
             }
@@ -148,9 +157,18 @@ impl Policy {
         }
     }
     pub fn proof(&self) -> &'static str {
+        if self.benchmark_repair.is_some() {
+            return "Show which assertion pins an implementation detail and why it is obsolete. Prove that the replacement still checks the intended behavior. Preserve the exact workload and its independent expected results.";
+        }
         match self.focus.as_str() {
+            "lean" => {
+                "Run stoke check-lean from the checkout root and report the theorem names, model assumptions, correspondence with real code and remaining gaps."
+            }
             "feature" => {
                 "Add a new test file with meaningful assertions about the behavior delivered. For Rust add a package tests/<name>.rs integration test with #[test] and assert!, assert_eq! or assert_ne!. For new scripts/<name>.py add scripts/test_<name>.py with unittest.TestCase, def test_... and self.assert... . Existing scripts and test files are read-only. Run the relevant checks and report measured evidence. Leave no edits if you cannot verify the result."
+            }
+            "performance" if self.game_benchmark.is_some() => {
+                "Cite a measured game hotspot and identify the part of its cost the compiler can affect. Add focused semantic coverage. Stoke runs the existing benchmarks, then independently recompiles the real game with both compilers. Require matching replay state and lower median time with 13/15 wins on either the game or an operation independently measured during gameplay. No fixed minimum gain. Reject regressions and distinguish operation-only wins. Do not claim FPS gains. If no safe improvement exists leave no edits and return clear."
             }
             "performance" => {
                 "Demonstrate a specific missed optimization and add focused semantic coverage. Measure the relevant workload before and after when possible. Stoke independently benchmarks the candidate against its parent and rejects noise and regressions. Do not invent gains. If no safe improvement exists leave no edits and return clear."
@@ -180,8 +198,11 @@ mod tests {
             state,
             port: 3939,
             minutes: 30,
+            workers: 1,
             auto_pr: None,
             auto_merge: false,
+            game_benchmark: None,
+            helium_execution: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
             available: vec![

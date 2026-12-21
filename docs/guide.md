@@ -53,7 +53,7 @@ Projects start in local mode. To publish new fixes for a particular project, ins
 2. Add `"auto_pr": "owner/repository"` to that project's object in `~/.config/stoke/config.projects.json`. For a standalone worker use its config.json instead. Replace the example with the exact GitHub repository for the checkout's origin.
 3. Restart Stoke. Remove both `auto_pr` and `auto_merge` and restart to disable publishing.
 
-Only tasks added while publishing is enabled qualify. Existing Inbox entries stay local. Each new verified fix gets a separate `stoke/fix-?` branch and a PR against the configured branch. **View PR** opens the result in T3. By default you review and merge on GitHub. In that mode **Apply** remains an independent local commit, so avoid doing both for the same fix.
+Only tasks added while publishing is enabled qualify. Existing Inbox entries stay local. Each new verified fix gets a separate `stoke/fix-*` branch and a PR against the configured branch. **View PR** opens the result in T3. By default you review and merge on GitHub. In that mode **Apply** remains an independent local commit, so avoid doing both for the same fix.
 
 Stoke builds from GitHub's branch and sends the original patch. It excludes local commits, uncommitted edits and conflict resolutions. If the GitHub base differs, Stoke repeats verification and independent review there, which can use additional quota. The patch, changed file names and a title become visible to everyone with repository access. GitHub Actions may run.
 
@@ -69,7 +69,17 @@ Stoke checks the PR destination, exact reviewed head and tree, base, review requ
 
 ## Board
 
-In **Inbox ? Board**, add a title and optional details. A card enters **Backlog** and can start immediately. **Run next** moves it ahead of other queued work. Complete an unstarted card to set it aside or reopen it later. Only the active job appears in **In progress**. When a branch changes, waiting fixes return to **Backlog** for rechecking. Stoke alternates rechecks with ordinary work, taking submitted cards before automatic findings. Apply requests and **Run next** take priority.
+In **Inbox → Board**, add a title and optional details. A card enters **Backlog** and can start immediately. **Run next** moves it ahead of other queued work. Complete an unstarted card to set it aside or reopen it later. Active jobs appear in **In progress**. When a branch changes, waiting fixes return to **Backlog** for rechecking. Stoke alternates rechecks with ordinary work, taking submitted cards before automatic findings. Apply requests and **Run next** take priority.
+
+Each project runs one card at a time by default. To run two independent cards together, stop Stoke, set `"workers": 2` in that project's entry in `~/.config/stoke/config.projects.json` (or `config.json` for the primary project), then restart. Each implementation uses its own T3 worktree. A card with unmet prerequisites stays in Backlog even when a slot is free. The investigator runs separately. Concurrent agents can use your subscription quota faster.
+
+For multi-milestone work, install a rolling-wave plan from [`roadmaps/`](../roadmaps/README.md) with `stoke backlog roadmap`. The Board displays milestone progress above the columns (`Milestone X of Y`, segmented bars, `M0`…`Mn` pills, and optional Neon escalation usage). Worker verification and planning reuse checkout slots paired 1-to-1 with persistent `CARGO_TARGET_DIR` directories (`stoke-target-0`, `stoke-target-1`, …) so Cargo keeps incremental caches warm per slot.
+
+Tasks that produce a visual demo (rendered frame, screenshot, chart, or diagram) can save one PNG, JPG, WEBP, or SVG file (up to 2 MB) to `.stoke-preview/preview.<ext>` in the worktree root with an optional one-line `.stoke-preview/caption.txt`. Stoke renders thumbnails on Board cards and in the **Recent demos** strip, and excludes `.stoke-preview/` from Git.
+
+Open a **Waiting** card to see which other cards need to land. **Run next** becomes available once they land. If T3 disconnects while a worker is following a task, **Reconnecting to T3** means Stoke is checking that same task again. It retries six times with increasing delays, without spending a repair attempt or starting a duplicate agent. If the connection stays down, the card moves to **Review** with its task reference saved for Retry.
+
+Stoke applies local commits one at a time and keeps one automatic merge PR in flight per project. If the first merge changes the base for the next patch, Stoke retests that patch and requests fresh review before publishing. Use `stoke status` to see the configured worker count and current jobs.
 
 Stoke checks whether a submitted task fits the project's available checks before starting work. The worker must explain how its result addresses the card. A reviewer checks proposed changes against the original request. Missing inputs or an unrelated proposal can send the card to **Review** with a reason. Retrying a rejected proposal starts fresh without the rejected patch.
 
@@ -90,13 +100,25 @@ Before coding, Stoke derives up to six acceptance criteria from the card and the
 
 With both `performance` and `feature` enabled, Stoke can queue a separate benchmark when an optimization lacks a local workload. Look for **Benchmark** in the backlog. That card may add one generator only. Stoke checks its output independently and reviews it before the original optimization can run again. Each task gets one automatic benchmark attempt. Missing external inputs and inconclusive measurements stay in Review.
 
-Each scheduled scan also considers up to six blocked investigations. If the investigator finds concrete evidence that a blocker has cleared, Stoke rechecks the original task. With feature checks enabled it may instead queue a missing tool or fixture. It skips pending approvals, publication failures and tasks waiting for a linked card. An investigation gets at most one discovery retry per branch tip and two overall. Missing external inputs stay in Review.
+Each scan can address up to six independent blockers. When a prerequisite first stalls, Stoke can bring the next scan forward once. If the investigator finds evidence that a blocker has cleared, Stoke rechecks the original task. With feature checks enabled, it can split out a missing tool or fixture, even when that work is itself a prerequisite. Automatic chains stop at three levels. Each card gets at most two automatic preparation steps from discovery and two discovery retries, with at most one retry per branch tip.
 
-To link a prerequisite yourself, pass `--unblocks CARD_ID` to `stoke backlog add` for the prerequisite. Once that work is applied or merged, Stoke requeues the original blocked revision once. Opening a PR, closing a card or marking it clear does not resume the dependent task.
+**Waiting** shows which card needs to land first. Stoke resumes the matching parent revision after the prerequisite lands. Pending approvals, manual rejections, publication failures and local adoptions stay outside automatic recovery. Work requiring unavailable inputs, such as real game recordings, stays in Review.
 
 **Correcting report** means Stoke saved the candidate diff, base and report before asking Sonnet to fix a summary, Inbox brief or feature evidence entry. Sonnet has no tools for this step. It cannot change the patch, verdict or scope. Two automatic attempts are available per candidate across restarts. If both fail, retrying the blocked card resumes report correction. A change still needs verification and independent review. A scope rejection or missing execution verdict cannot be corrected this way.
 
 The T3 bridge checks the complete message against the 120,000 UTF-16 unit limit. It can move the patch, input JSON or entire assignment into a local file under ~/.local/state/stoke/drafts. Workers need read access to that directory. Drafts may contain private code and remain on disk. Only remove them after the corresponding runs have finished.
+
+Opus returns a structured verdict tied to the exact card and patch. If it times out or returns an incomplete verdict, Sonnet can independently review the same evidence. A rejection or scope decision stops that fallback. Every approval still requires a valid verdict.
+
+For submitted cards, Stoke sends the rejected patch and feedback back for repair. After the first repair, the next two can start immediately if both the patch and the feedback have changed. Repeated failures trigger increasing delays from 10 minutes up to 6 hours. Restarting the worker preserves the retry history. Automatically discovered tasks get one extra repair after the usual attempts.
+
+Helium returns its result as JSON in the final assistant message. The bridge accepts only a completed reply from the assigned thread and run, including its verified background continuation. This avoids a separate permission prompt for submitting results. Tool permissions, scope checks, tests and independent review still apply.
+
+Stoke waits for T3 background work to finish. When a run ends without a result and no patch was saved, Stoke checks the original thread for late output before starting one replacement run. Two missing results within 30 minutes without a successful handoff pause new runs and discovery for that project for 10 minutes. Existing runs and patch checks can continue.
+
+A malformed feature plan gets one final planning attempt before implementation. If a worker reports that a stale performance patch is unnecessary, Stoke can request one fresh assessment against the current branch. Closing that card still requires passing tests and independent confirmation of the existing behavior.
+
+To link a prerequisite yourself, pass `--unblocks CARD_ID` to `stoke backlog add` for the prerequisite. Once that work is applied or merged, Stoke requeues the original blocked revision once. Opening a PR, closing a card or marking it clear does not resume the dependent task.
 
 ### Adopt a local feature
 
@@ -110,6 +132,12 @@ Stoke takes only the selected changes and applies them to the GitHub branch in a
 
 Use `--exclude path` to omit a file, `--amend followup.patch` to correct only selected files, `--test tests/example.rs=local-test.rs` to supply a new test, or `--evidence "Observed result"` to record observations for review. These are optional. Excluded files stay local. A conflict or a failed check stops publication. Select only changes suitable for the project's providers and GitHub destination.
 
+## Build cache cleanup
+
+On startup and every 30 minutes, Stoke checks linked T3 worktrees on its own run branches. After two hours of inactivity it clears Cargo's ignored debug and release intermediates (deps, build, incremental and .fingerprint). It keeps the checkout, top-level binaries and reports outside those directories. A later build may take longer.
+
+Pending runs, locked worktrees, busy Cargo profiles and profiles containing tracked files are skipped. Cleanup runs locally even when discovery is paused. The worker log records how many profiles were cleaned.
+
 ## Controls
 
 ```powershell
@@ -120,7 +148,7 @@ stoke report-issue --project "example/app" --title "Search skips the first resul
 stoke drain
 ```
 
-Use the T3 project name or full checkout path. If two checkouts share a name, use the full path. The optional [report-issue skill](../skills/report-issue/SKILL.md) can route findings from chats. Install the skill in your agent?s skills directory and make sure stoke is on PATH.
+Use the T3 project name or full checkout path. If two checkouts share a name, use the full path. The optional [report-issue skill](../skills/report-issue/SKILL.md) can route findings from chats. Install the skill in your agent’s skills directory and make sure stoke is on PATH.
 
 - **Pause** stops new automatic work for one project. Active work can finish. **Drain** stops the service after active jobs finish.
 - **Open thread** opens the latest execution or repair turn. Discovery and independent review run separately. Overlapping edits are tested in isolation. If intent is unclear Stoke stops for review. Apply requires a fresh click.
@@ -129,8 +157,11 @@ Use the T3 project name or full checkout path. If two checkouts share a name, us
 
 ## Providers
 
-The default uses Claude Sonnet 5.5 for discovery and execution and Claude Opus 5.5 for review. Check [the model IDs](../src/agents.rs) against your account. Optional Gemini discovery uses the signed-in Antigravity CLI with Sonnet fallback. Set `gemini_discovery` to true in config.json before adding projects, or in an existing project's entry while stopped. There are no automatic Codex calls.
+The default uses Claude Sonnet 5.5 for discovery and execution and Claude Opus 5.5 for review. Check [the model IDs](../src/agents.rs) against your account. Optional Gemini discovery uses the signed-in Antigravity CLI with Sonnet fallback. Set `gemini_discovery` to true in config.json before adding projects, or in an existing project's entry while stopped. Set `"helium_execution": true` on an individual project to run implementation and conflict resolution with Gemini Helium through T3 Antigravity. This option is independent of discovery. Sonnet still selects checks and plans features and roadmap waves, and Opus reviews the results. On rolling-wave roadmaps, hard replans can also escalate a card to Gemini Neon (`gemini-4-neon`) within the roadmap's configured `neon_calls` budget (up to 6). There are no automatic Codex calls.
 
 ## Development
 
 Run `cargo test --release --locked` for local tests without provider calls. The ignored benchmark requires two Kiln copies and Lune. The frontend integrates with the desktop app through a source patch and uses the [upstream T3 license](../frontend/LICENSE-T3.txt). This is an independent project.
+### Waiting for prerequisites
+
+Use `stoke backlog add --project example/app --title "Build the client" --depends-on report-EXAMPLE` with a prerequisite ID from the same board. Repeat the flag for each required card. The worker waits for every prerequisite to land with a recorded commit. A closed card, a passing check or an open pull request alone cannot release the dependent card. Inspect `dependsOn` and `waitingFor` with `stoke backlog list --project example/app`.

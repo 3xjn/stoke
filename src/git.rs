@@ -1,10 +1,11 @@
 use crate::{Policy, Resolution, resolve};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -75,17 +76,47 @@ pub fn head(repo: &Path, branch: &str) -> Result<String> {
     revision(repo)
 }
 
-/// Disallow linked object stores and remove the source remote before handing
-/// a checkout to a worker. Uncommitted changes never enter the clone.
-pub fn checkout(repo: &Path, head: &str) -> Result<TempDir> {
-    ensure!(
-        matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Expected a full commit ID"
-    );
-    let dir = tempfile::Builder::new().prefix("stoke-").tempdir()?;
-    let source = std::path::absolute(repo)?;
+fn slot_pools() -> &'static Mutex<HashMap<PathBuf, Vec<bool>>> {
+    static POOLS: OnceLock<Mutex<HashMap<PathBuf, Vec<bool>>>> = OnceLock::new();
+    POOLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Exclusive reusable checkout paired 1-to-1 with its own `CARGO_TARGET_DIR`.
+/// Keeps `env!("CARGO_MANIFEST_DIR")` stable across runs while preventing
+/// concurrent workers on the same repo from racing on `.exe` files on Windows.
+pub(crate) struct WorkSlot {
+    dir: PathBuf,
+    target: PathBuf,
+    key: Option<(PathBuf, usize)>,
+    _temp: Option<TempDir>,
+}
+
+impl WorkSlot {
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) fn target_dir(&self) -> &Path {
+        &self.target
+    }
+}
+
+impl Drop for WorkSlot {
+    fn drop(&mut self) {
+        if let Some((key, slot)) = self.key.take() {
+            let mut pools = slot_pools().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(in_use) = pools.get_mut(&key)
+                && slot < in_use.len()
+            {
+                in_use[slot] = false;
+            }
+        }
+    }
+}
+
+fn clone_into(dir: &Path, source: &Path, head: &str) -> Result<()> {
     git(
-        dir.path(),
+        dir,
         &[
             "clone",
             "--no-local",
@@ -96,26 +127,109 @@ pub fn checkout(repo: &Path, head: &str) -> Result<TempDir> {
             ".",
         ],
     )?;
-    // The GitHub tip may only be referenced by Stoke's private ref, which
-    // a regular clone does not copy. Fetch exactly that commit from the local source.
-    if git(dir.path(), &["cat-file", "-e", head]).is_err() {
+    if git(dir, &["cat-file", "-e", head]).is_err() {
+        git(dir, &["fetch", "--quiet", "--no-tags", "origin", head])?;
+    }
+    git(dir, &["checkout", "--detach", "--quiet", head])?;
+    git(dir, &["remote", "remove", "origin"])?;
+    ensure!(revision(dir)? == head, "Unexpected checkout revision");
+    Ok(())
+}
+
+fn reset_slot(dir: &Path, source: &Path, head: &str) -> Result<()> {
+    ensure!(dir.join(".git").is_dir(), "Missing slot .git directory");
+    if git(dir, &["cat-file", "-e", head]).is_err() {
         git(
-            dir.path(),
-            &["fetch", "--quiet", "--no-tags", "origin", head],
+            dir,
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--",
+                source.to_str().context("Non-UTF-8 repository path")?,
+                head,
+            ],
         )?;
     }
-    git(dir.path(), &["checkout", "--detach", "--quiet", head])?;
-    git(dir.path(), &["remote", "remove", "origin"])?;
+    let _ = git(dir, &["reset", "--hard", "--quiet"]);
+    git(dir, &["checkout", "--detach", "--force", "--quiet", head])?;
+    git(dir, &["clean", "-ffdx", "--quiet"])?;
+    ensure!(revision(dir)? == head, "Unexpected checkout revision");
     ensure!(
-        revision(dir.path())? == head,
-        "Unexpected checkout revision"
+        git(dir, &["status", "--porcelain"])?.trim().is_empty(),
+        "Dirty slot after clean"
     );
+    Ok(())
+}
+
+pub(crate) fn checkout_slot(repo: &Path, head: &str) -> Result<WorkSlot> {
+    ensure!(
+        matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Expected a full commit ID"
+    );
+    let source = std::path::absolute(repo)?;
+    if let Ok(common) = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) {
+        let common_path = PathBuf::from(common.trim());
+        if common_path.is_dir()
+            && let Ok(key) = std::fs::canonicalize(&common_path)
+        {
+            let slot_idx = {
+                let mut pools = slot_pools().lock().unwrap_or_else(|e| e.into_inner());
+                let in_use = pools.entry(key.clone()).or_default();
+                if let Some(pos) = in_use.iter().position(|used| !*used) {
+                    in_use[pos] = true;
+                    pos
+                } else {
+                    in_use.push(true);
+                    in_use.len() - 1
+                }
+            };
+            let dir = common_path.join("stoke-work").join(format!("slot-{slot_idx}"));
+            let target = common_path.join(format!("stoke-target-{slot_idx}"));
+            let slot = WorkSlot {
+                dir,
+                target,
+                key: Some((key, slot_idx)),
+                _temp: None,
+            };
+            if reset_slot(&slot.dir, &source, head).is_err() {
+                let _ = std::fs::remove_dir_all(&slot.dir);
+                std::fs::create_dir_all(&slot.dir)?;
+                clone_into(&slot.dir, &source, head)?;
+            }
+            return Ok(slot);
+        }
+    }
+    let tmp = checkout(repo, head)?;
+    let dir = tmp.path().to_path_buf();
+    let target = dir.join("target");
+    Ok(WorkSlot {
+        dir,
+        target,
+        key: None,
+        _temp: Some(tmp),
+    })
+}
+
+/// Disallow linked object stores and remove the source remote before handing
+/// a checkout to a worker. Uncommitted changes never enter the clone.
+pub fn checkout(repo: &Path, head: &str) -> Result<TempDir> {
+    ensure!(
+        matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Expected a full commit ID"
+    );
+    let dir = tempfile::Builder::new().prefix("stoke-").tempdir()?;
+    let source = std::path::absolute(repo)?;
+    clone_into(dir.path(), &source, head)?;
     Ok(dir)
 }
 
 fn check_policy(policy: &Policy) -> Result<()> {
     let valid = match policy.focus.as_str() {
-        "project" | "feature" => policy.packages.is_empty(),
+        "project" | "feature" | "lean" => policy.packages.is_empty(),
         "validation" => policy.packages == ["kiln-ir"],
         "performance" | "differential" => {
             !policy.packages.is_empty()
@@ -258,6 +372,16 @@ fn feature_source(path: &str) -> bool {
 }
 
 pub(crate) fn allowed(path: &str, policy: &Policy) -> bool {
+    if let Some(target) = &policy.benchmark_repair {
+        return policy.focus == "feature" && path == target && is_generator(path);
+    }
+    if policy.focus == "lean" {
+        return crate::lean::allowed(path)
+            || path == "proofs/README.md"
+            || regex::Regex::new(r"^crates/kiln-(ir|opt)/tests/proof_[a-z0-9_]+\.rs$")
+                .unwrap()
+                .is_match(path);
+    }
     let lower = path.to_ascii_lowercase();
     if lower
         .rsplit('/')
@@ -335,7 +459,20 @@ pub(crate) fn files(dir: &Path, base: &str, tree: &str, policy: &Policy) -> Resu
                 && seen.insert(path.to_ascii_lowercase()),
             "Only new or modified source and test files in scope are allowed. Check {path}."
         );
-        if policy.focus == "feature" && feature_addition(path) {
+        if policy.benchmark_repair.is_some() {
+            ensure!(
+                meta[4] == "M",
+                "A benchmark repair must modify its existing generator"
+            );
+        } else if (policy.focus == "lean" && path.ends_with(".rs"))
+            || (policy.focus == "feature"
+                && feature_addition(path)
+                && (is_generator(path)
+                    || !policy
+                        .wave_scope
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(path))))
+        {
             ensure!(
                 meta[4] == "A",
                 "Existing tests, benchmarks, fixtures and scripts are read-only. Add an independent file instead of changing {path}."
@@ -359,11 +496,77 @@ pub(crate) fn is_generator(path: &str) -> bool {
 
 /// Snapshot untracked tests too, without staging anything in the user's T3 thread.
 pub fn diff(dir: &Path, head: &str, policy: &Policy) -> Result<(String, Vec<String>)> {
+    let (patch, paths, _) = candidate_diff(dir, head, policy, false)?;
+    Ok((patch, paths))
+}
+
+pub fn candidate_diff(
+    dir: &Path,
+    head: &str,
+    policy: &Policy,
+    fixed: bool,
+) -> Result<(String, Vec<String>, Vec<String>)> {
     ensure!(revision(dir)? == head, "Worker changed the base commit");
     let tmp = tempfile::tempdir()?;
     let index = tmp.path().join("index");
     run(dir, Some(&index), &["read-tree", head], "")?;
     run(dir, Some(&index), &["add", "--all", "--", "."], "")?;
+    // Optional agent-dropped visual previews are harvested out-of-band and never committed.
+    if git(dir, &["ls-tree", "-d", head, "--", ".stoke-preview"])?
+        .trim()
+        .is_empty()
+    {
+        run(
+            dir,
+            Some(&index),
+            &[
+                "rm",
+                "-r",
+                "--cached",
+                "--ignore-unmatch",
+                "--",
+                ".stoke-preview",
+            ],
+            "",
+        )?;
+    } else {
+        run(
+            dir,
+            Some(&index),
+            &["restore", "--staged", "--source", head, "--", ".stoke-preview"],
+            "",
+        )?;
+    }
+    // Restore only tracked, modified generators in the private index. Additions
+    // still require separate coverage and deletions still fail scope checks.
+    let mut excluded = Vec::new();
+    if fixed && policy.focus == "performance" {
+        let modified = run(
+            dir,
+            Some(&index),
+            &[
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--diff-filter=M",
+                "--name-only",
+                "-z",
+                head,
+                "--",
+                "crates/kiln-luau/tests",
+            ],
+            "",
+        )?;
+        for path in modified.split_terminator('\0').filter(|p| is_generator(p)) {
+            run(
+                dir,
+                Some(&index),
+                &["restore", "--staged", "--source", head, "--", path],
+                "",
+            )?;
+            excluded.push(path.to_owned());
+        }
+    }
     let tree = run(dir, Some(&index), &["write-tree"], "")?;
     let paths = files(dir, head, tree.trim(), policy)?;
     let patch = git(
@@ -381,19 +584,26 @@ pub fn diff(dir: &Path, head: &str, policy: &Policy) -> Result<(String, Vec<Stri
             "--",
         ],
     )?;
-    Ok((patch, paths))
+    Ok((patch, paths, excluded))
 }
 
-fn test(dir: &Path, policy: &Policy) -> Result<()> {
+fn cargo_env(cmd: &mut Command, target_dir: &Path) {
+    cmd.env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_INCREMENTAL", "0");
+    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        cmd.env("CARGO_BUILD_JOBS", "4");
+    }
+}
+
+pub(crate) fn test(dir: &Path, target_dir: &Path, policy: &Policy) -> Result<()> {
     let mut cmd = command("cargo", dir);
-    cmd.args(["test", "--locked"])
-        .args(
-            policy
-                .packages
-                .iter()
-                .flat_map(|name| ["-p", name.as_str()]),
-        )
-        .env("CARGO_TARGET_DIR", dir.join("target"));
+    cmd.args(["test", "--locked"]).args(
+        policy
+            .packages
+            .iter()
+            .flat_map(|name| ["-p", name.as_str()]),
+    );
+    cargo_env(&mut cmd, target_dir);
     run_check(cmd, &format!("{} tests", policy.packages.join(", ")))
 }
 
@@ -424,10 +634,23 @@ fn checked_output(mut cmd: Command, label: &str, expected: Option<&str>) -> Resu
                 return Ok(());
             }
             let size = log.metadata()?.len();
-            log.seek(SeekFrom::Start(size.saturating_sub(2000)))?;
+            log.seek(SeekFrom::Start(size.saturating_sub(8000)))?;
             let mut buf = Vec::new();
             log.read_to_end(&mut buf)?;
-            bail!("{label} failed: {}", String::from_utf8_lossy(&buf).trim());
+            let raw = String::from_utf8_lossy(&buf);
+            // Compact huge linker command-line dumps so the real error line survives truncation.
+            let compact: String = raw
+                .lines()
+                .filter(|line| !(line.trim_start().starts_with("= note: \"") && line.len() > 400))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tail = if compact.len() > 2000 {
+                let start = compact.floor_char_boundary(compact.len() - 2000);
+                &compact[start..]
+            } else {
+                compact.as_str()
+            };
+            bail!("{label} failed: {}", tail.trim());
         }
         if start.elapsed() >= Duration::from_secs(600) {
             let _ = child.kill();
@@ -438,7 +661,11 @@ fn checked_output(mut cmd: Command, label: &str, expected: Option<&str>) -> Resu
     }
 }
 
-fn project_checks(dir: &Path, checks: &[Vec<String>]) -> Result<String> {
+pub(crate) fn project_checks(
+    dir: &Path,
+    target_dir: &Path,
+    checks: &[Vec<String>],
+) -> Result<String> {
     ensure!(!checks.is_empty(), "No project checks configured");
     let mut passed = Vec::new();
     for argv in checks {
@@ -466,9 +693,8 @@ fn project_checks(dir: &Path, checks: &[Vec<String>]) -> Result<String> {
             }
         };
         let mut cmd = command(program.as_str(), dir);
-        cmd.args(args)
-            .env("CI", "true")
-            .env("CARGO_TARGET_DIR", dir.join("target"));
+        cmd.args(args).env("CI", "true");
+        cargo_env(&mut cmd, target_dir);
         run_check(cmd, &label)?;
         passed.push(label);
     }
@@ -482,8 +708,17 @@ pub(crate) fn tested_tree(
     policy: &Policy,
 ) -> Result<(String, Vec<String>, String)> {
     ensure!(!patch.trim().is_empty(), "No fix to verify");
-    let candidate = checkout(repo, head)?;
+    // Keep timed performance comparisons away from other Stoke test builds.
+    // Ordinary verification runs concurrently in separate clones.
+    static CHECKS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    let (_benchmark, _ordinary) = if policy.focus == "performance" {
+        (Some(CHECKS.write().unwrap()), None)
+    } else {
+        (None, Some(CHECKS.read().unwrap()))
+    };
+    let candidate = checkout_slot(repo, head)?;
     let dir = candidate.path();
+    let target = candidate.target_dir();
     // Never let the proposed fix select its own checks. Re-discover them
     // from the committed base each time, including on Apply and recovery.
     let checks = matches!(policy.focus.as_str(), "project" | "feature")
@@ -503,7 +738,7 @@ pub(crate) fn tested_tree(
                 .any(|p| p.starts_with("crates/kiln-luau/tests/")),
             "Add a differential integration test that fails on the original compiler"
         );
-        let before = checkout(repo, head)?;
+        let before = checkout_slot(repo, head)?;
         run(
             before.path(),
             None,
@@ -515,7 +750,7 @@ pub(crate) fn tested_tree(
             ],
             patch,
         )?;
-        match test(before.path(), policy) {
+        match test(before.path(), before.target_dir(), policy) {
             Ok(()) => bail!(
                 "The new regression test also passes on the original compiler. Demonstrate the mismatch first."
             ),
@@ -527,7 +762,26 @@ pub(crate) fn tested_tree(
             }
         }
     }
-    let evidence = if policy.focus == "feature" {
+    let evidence = if policy.focus == "lean" {
+        let mut proof = crate::lean::check(dir)?;
+        for path in paths.iter().filter(|name| name.ends_with(".rs")) {
+            let package = path.split('/').nth(1).context("Missing package")?;
+            let target_test = Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .context("Missing test")?;
+            let mut cmd = command("cargo", dir);
+            cmd.args(["test", "--locked", "-p", package, "--test", target_test]);
+            cargo_env(&mut cmd, target);
+            checked_output(
+                cmd,
+                path,
+                Some(r"(?m)^test result: ok\. [1-9][0-9]* passed;"),
+            )?;
+            proof.push_str(&format!(" Passed {path}."));
+        }
+        proof
+    } else if policy.focus == "feature" {
         let generators = paths.iter().any(|p| is_generator(p));
         if generators {
             ensure!(
@@ -540,32 +794,48 @@ pub(crate) fn tested_tree(
         let plan =
             crate::project::feature_checks(dir, &paths, checks.unwrap(), packages.as_deref())?;
         let mut evidence = Vec::new();
+        if let Some(path) = &policy.benchmark_repair {
+            let baseline = checkout(repo, head)?;
+            evidence.push(crate::validation::check_benchmark_repair(
+                baseline.path(),
+                dir,
+                path,
+            )?);
+        }
         if !plan.suites.is_empty() {
-            evidence.push(project_checks(dir, &plan.suites)?);
+            evidence.push(project_checks(dir, target, &plan.suites)?);
         }
         for (argv, pattern) in plan.tests {
             let mut cmd = command(&argv[0], dir);
-            cmd.args(&argv[1..])
-                .env("CI", "true")
-                .env("CARGO_TARGET_DIR", dir.join("target"));
+            cmd.args(&argv[1..]).env("CI", "true");
+            cargo_env(&mut cmd, target);
             let label = argv.join(" ");
             checked_output(cmd, &label, Some(pattern))?;
             evidence.push(format!("Passed: {label}"));
         }
-        if generators {
+        if generators && policy.benchmark_repair.is_none() {
             crate::validation::check_added_benchmarks(dir, &paths)?;
             evidence.push("Validated independent benchmark inputs".into());
         }
         evidence.join(". ")
     } else if let Some(checks) = checks {
-        project_checks(dir, &checks)?
+        project_checks(dir, target, &checks)?
     } else {
-        test(dir, policy)?;
+        test(dir, target, policy)?;
         if policy.focus == "validation" {
             "kiln-ir tests passed".to_owned()
         } else {
             let baseline = checkout(repo, head)?;
-            crate::validation::compare(baseline.path(), dir, policy.focus == "performance")?
+            use crate::validation::{Check, compare};
+            if policy.focus != "performance" {
+                compare(baseline.path(), dir, Check::Differential)?
+            } else if let Some(driver) = &policy.game_benchmark {
+                let checks = compare(baseline.path(), dir, Check::Game)?;
+                let result = crate::game::compare(driver, baseline.path(), dir)?;
+                format!("{checks} {result}")
+            } else {
+                compare(baseline.path(), dir, Check::Synthetic)?
+            }
         }
     };
     ensure!(
@@ -831,6 +1101,9 @@ mod tests {
     fn validation() -> Policy {
         Policy {
             focus: "validation".into(),
+            benchmark_repair: None,
+            game_benchmark: None,
+            wave_scope: vec![],
             packages: vec!["kiln-ir".into()],
         }
     }
@@ -956,6 +1229,17 @@ mod tests {
             assert!(diff(repo, &head(repo, "main")?, &policy).is_err(), "{file}");
             fs::write(path, "original\n")?;
         }
+        // A wave-scoped existing test may be modified, while unscoped tests remain read-only.
+        let scoped_test = "crates/kiln-luau/tests/pgo.rs";
+        let mut wave_policy = Policy::new("feature")?;
+        wave_policy.wave_scope = vec![scoped_test.into()];
+        fs::write(repo.join(scoped_test), "updated\n")?;
+        let (_, paths) = diff(repo, &head(repo, "main")?, &wave_policy)?;
+        assert_eq!(paths, [scoped_test]);
+        fs::write(repo.join(scoped_test), "original\n")?;
+        fs::write(repo.join(generator), "changed\n")?;
+        assert!(diff(repo, &head(repo, "main")?, &wave_policy).is_err());
+        fs::write(repo.join(generator), "original\n")?;
         Ok(())
     }
 
@@ -1076,6 +1360,9 @@ mod tests {
         fs::write(dir.join(file), "pub fn pass() {}")?;
         let mut policy = Policy {
             focus: "performance".into(),
+            benchmark_repair: None,
+            game_benchmark: None,
+            wave_scope: vec![],
             packages: vec!["kiln-opt".into()],
         };
         let (patch, paths) = diff(dir, &base, &policy)?;
@@ -1118,6 +1405,112 @@ mod tests {
         assert!(check_policy(&policy).is_err());
         policy.packages.clear();
         assert!(check_policy(&policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Lean 4"]
+    fn lean_candidate_is_rechecked_in_a_clean_checkout() -> Result<()> {
+        let target = fixture()?;
+        let root = target.path();
+        let base = head(root, "main")?;
+        let policy = Policy::new("lean")?;
+        fs::create_dir(root.join("proofs"))?;
+        fs::create_dir_all(root.join("crates/kiln-ir/tests"))?;
+        fs::write(
+            root.join("crates/kiln-ir/tests/proof_answer.rs"),
+            "#[test] fn example() { assert_eq!(kiln_ir::answer(), 0); }",
+        )?;
+        let proof = root.join("proofs/Answer.lean");
+        fs::write(&proof, "theorem result : (0 : Nat) = 0 := rfl")?;
+        let (patch, _, _) = candidate_diff(root, &base, &policy, true)?;
+        let (_, paths, summary) = tested_tree(root, &base, &patch, &policy)?;
+        assert_eq!(paths.len(), 2);
+        assert!(summary.contains("proof_answer.rs"));
+        fs::write(&proof, "theorem result : False := by sorry")?;
+        let (bad, _) = diff(root, &base, &policy)?;
+        assert!(tested_tree(root, &base, &bad, &policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lean_policy_only_accepts_proofs_and_new_correspondence_tests() -> Result<()> {
+        let policy = Policy::new("lean")?;
+        check_policy(&policy)?;
+        assert!(allowed("proofs/Kiln/IR.lean", &policy));
+        assert!(allowed("proofs/README.md", &policy));
+        assert!(allowed("crates/kiln-opt/tests/proof_branch.rs", &policy));
+        for path in [
+            "lakefile.lean",
+            "proofs/../Evil.lean",
+            "proofs/IR.olean",
+            "crates/kiln-opt/src/lib.rs",
+            ".github/workflows/proof.yml",
+        ] {
+            assert!(!allowed(path, &policy));
+        }
+        let target = fixture()?;
+        let root = target.path();
+        let test = "crates/kiln-ir/tests/proof_model.rs";
+        fs::create_dir_all(root.join("crates/kiln-ir/tests"))?;
+        fs::write(root.join(test), "original")?;
+        git(root, &["add", test])?;
+        git(root, &["commit", "-m", "test"])?;
+        fs::write(root.join(test), "replaced")?;
+        assert!(diff(root, &head(root, "main")?, &policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn repair_may_only_modify_the_selected_existing_generator() -> Result<()> {
+        let work = repository()?;
+        let root = work.path();
+        let bench = "crates/kiln-luau/tests/stoke_bench_loop.rs";
+        let other = "crates/kiln-luau/tests/stoke_bench_other.rs";
+        fs::create_dir_all(root.join(bench).parent().unwrap())?;
+        fs::write(root.join(bench), "original")?;
+        git(root, &["add", bench])?;
+        git(root, &["commit", "-m", "original"])?;
+        let base = revision(root)?;
+        let mut policy = Policy::new("feature")?;
+        fs::write(root.join(bench), "replacement")?;
+        assert!(diff(root, &base, &policy).is_err());
+        policy.benchmark_repair = Some(bench.into());
+        assert_eq!(diff(root, &base, &policy)?.1, [bench]);
+        fs::write(root.join(other), "new")?;
+        assert!(diff(root, &base, &policy).is_err());
+        fs::write(root.join(bench), "original")?;
+        policy.benchmark_repair = Some(other.into());
+        assert!(diff(root, &base, &policy).is_err());
+        assert!(!allowed("crates/kiln-luau/src/lib.rs", &policy));
+        assert!(!allowed("crates/kiln-luau/tests/pgo.rs", &policy));
+        Ok(())
+    }
+
+    #[test]
+    fn performance_fix_keeps_original_benchmark_without_touching_checkout() -> Result<()> {
+        let target = fixture()?;
+        let dir = target.path();
+        let bench = "crates/kiln-luau/tests/stoke_bench_loop.rs";
+        fs::create_dir_all(dir.join(bench).parent().unwrap())?;
+        fs::write(dir.join(bench), "original")?;
+        git(dir, &["add", bench])?;
+        git(dir, &["commit", "-m", "benchmark"])?;
+        let base = head(dir, "main")?;
+        let policy = Policy::new("performance")?;
+        fs::write(dir.join(bench), "edited")?;
+        git(dir, &["add", bench])?;
+        let staged = git(dir, &["write-tree"])?;
+        fs::write(dir.join(LIB), "optimized")?;
+        let (patch, paths, excluded) = candidate_diff(dir, &base, &policy, true)?;
+        assert_eq!(excluded, [bench]);
+        assert_eq!(paths, [LIB]);
+        assert!(patch.contains("optimized") && !patch.contains(bench));
+        assert_eq!(git(dir, &["write-tree"])?, staged);
+        assert_eq!(fs::read_to_string(dir.join(bench))?, "edited");
+        assert!(diff(dir, &base, &policy).is_err());
+        fs::remove_file(dir.join(bench))?;
+        assert!(candidate_diff(dir, &base, &policy, true).is_err());
         Ok(())
     }
 
@@ -1322,6 +1715,61 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("other"))?.trim(), "unstaged");
         assert_eq!(git(repo, &["status", "--porcelain"])?.trim(), "MM other");
         assert!(land().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stoke_preview_directory_is_excluded_from_candidate_diff() -> Result<()> {
+        let target = fixture()?;
+        let repo = target.path();
+        let base = head(repo, "main")?;
+        let work = checkout(repo, &base)?;
+        let dir = work.path();
+        fs::create_dir_all(dir.join(".stoke-preview"))?;
+        fs::write(
+            dir.join(".stoke-preview/preview.png"),
+            b"\x89PNG\r\n\x1a\nfake",
+        )?;
+        fs::write(dir.join(".stoke-preview/caption.txt"), "Rendered demo frame")?;
+        fs::write(dir.join(LIB), "pub fn answer()->u8 { 42 }\n")?;
+        let (patch, paths, _) = candidate_diff(dir, &base, &validation(), true)?;
+        assert_eq!(paths, [LIB]);
+        assert!(!patch.contains(".stoke-preview"));
+        assert!(!patch.contains("preview.png"));
+        Ok(())
+    }
+
+    #[test]
+    fn checkout_slot_pairs_stable_dirs_exclusively_and_reuses_cleanly() -> Result<()> {
+        let target = fixture()?;
+        let repo = target.path();
+        let base = head(repo, "main")?;
+        let slot0 = checkout_slot(repo, &base)?;
+        let slot1 = checkout_slot(repo, &base)?;
+        assert_ne!(slot0.path(), slot1.path());
+        assert_ne!(slot0.target_dir(), slot1.target_dir());
+        assert_eq!(slot0.path().file_name().and_then(|n| n.to_str()), Some("slot-0"));
+        assert_eq!(slot1.path().file_name().and_then(|n| n.to_str()), Some("slot-1"));
+        assert_eq!(
+            slot0.target_dir().file_name().and_then(|n| n.to_str()),
+            Some("stoke-target-0")
+        );
+        assert_eq!(
+            slot1.target_dir().file_name().and_then(|n| n.to_str()),
+            Some("stoke-target-1")
+        );
+        // Dirty slot0 with an untracked file and tracked edit, drop it, and verify clean reuse.
+        fs::write(slot0.path().join("junk.tmp"), "dirty")?;
+        fs::write(slot0.path().join(LIB), "dirty edit\n")?;
+        let slot0_path = slot0.path().to_path_buf();
+        drop(slot0);
+        let reused = checkout_slot(repo, &base)?;
+        assert_eq!(reused.path(), slot0_path);
+        assert!(!reused.path().join("junk.tmp").exists());
+        assert!(git(reused.path(), &["status", "--porcelain"])?.trim().is_empty());
+        assert!(git(repo, &["status", "--porcelain"])?.trim().is_empty());
+        drop(slot1);
+        drop(reused);
         Ok(())
     }
 }

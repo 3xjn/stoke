@@ -2,19 +2,25 @@ mod adopt;
 mod agents;
 mod board;
 mod checkpoint;
+mod cleanup;
 mod engine;
 mod git;
+mod game;
+mod lean;
 mod project;
 mod publish;
 mod reconcile;
+mod recovery;
 mod registry;
 mod reports;
+mod roadmap;
 mod resolve;
 mod settings;
 mod setup;
 mod t3;
 mod validation;
 mod web;
+mod wave;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
@@ -50,6 +56,11 @@ enum Action {
     Setup {
         #[arg(long)]
         dest: PathBuf,
+    },
+    /// Independently compile and audit a local proofs directory.
+    CheckLean {
+        #[arg(default_value = ".")]
+        repo: PathBuf,
     },
     /// Show the checks detected for a trusted checkout without executing them.
     Detect {
@@ -94,8 +105,14 @@ struct Config {
     branch: String,
     port: u16,
     minutes: i64,
+    #[serde(default = "default_workers")]
+    workers: usize,
     #[serde(default)]
     gemini_discovery: bool,
+    #[serde(default)]
+    helium_execution: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    game_benchmark: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_pr: Option<String>,
     #[serde(default)]
@@ -105,6 +122,9 @@ struct Config {
     #[serde(default = "settings::defaults")]
     available: Vec<String>,
     state: PathBuf,
+}
+fn default_workers() -> usize {
+    1
 }
 impl Config {
     fn db(&self) -> PathBuf {
@@ -139,22 +159,62 @@ impl Config {
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct Db {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    wave: Option<wave::State>,
     repository: PathBuf,
     branch: String,
     next: DateTime<Utc>,
     items: Vec<Item>,
     #[serde(skip)]
     next_overlap_check: DateTime<Utc>,
-    #[serde(default)]
-    active: Option<V>,
+    // Claims are session-local. Older state has a single "active" field,
+    // which is discarded on startup, just like stale claims after a restart.
+    #[serde(default, rename = "activities")]
+    active: Vec<V>,
     #[serde(skip)]
     scouting: Option<V>,
     #[serde(default)]
     discovery_error: String,
     #[serde(default)]
+    last_missing_output: Option<DateTime<Utc>>,
+    #[serde(default)]
+    execution_cooldown: Option<DateTime<Utc>>,
+    #[serde(default)]
     scans: u64,
     #[serde(default)]
     recheck_next: bool,
+}
+impl Db {
+    fn cooling_down(&self, now: DateTime<Utc>) -> bool {
+        self.execution_cooldown.is_some_and(|until| until > now)
+    }
+
+    fn observe_handoff(&mut self, missing: bool, now: DateTime<Utc>) {
+        if !missing {
+            self.last_missing_output = None;
+            self.execution_cooldown = None;
+        } else if self.last_missing_output.replace(now)
+            .is_some_and(|last| now - last < chrono::Duration::minutes(30))
+        {
+            let until = now + chrono::Duration::minutes(10);
+            self.execution_cooldown = Some(until);
+            eprintln!("{now} {} repeated missing T3 results. Delaying new runs until {until}", self.repository.display());
+        }
+    }
+
+    fn active_for(&self, id: &str) -> Option<&V> {
+        self.active.iter().find(|a| a["id"] == id)
+    }
+    fn set_active(&mut self, activity: V) {
+        if let Some(a) = self.active.iter_mut().find(|a| a["id"] == activity["id"]) {
+            *a = activity;
+        } else {
+            self.active.push(activity);
+        }
+    }
+    fn finish(&mut self, id: &str) {
+        self.active.retain(|a| a["id"] != id);
+    }
 }
 #[derive(Default, Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -193,6 +253,9 @@ struct Item {
     commit: String,
     revision: u64,
     focus: String,
+    // Granted only by the scheduler. Never deserialize a permission from a report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    benchmark_repair: Option<String>,
     project_goal: Option<String>,
     reviewed_scope: String,
     acceptance: Vec<String>,
@@ -222,10 +285,13 @@ impl Item {
                 .unwrap()
                 .push(json!([self.acceptance, self.order["acceptanceEvidence"]]));
         }
+        if let Some(path) = &self.benchmark_repair {
+            key.as_array_mut().unwrap().push(json!(path));
+        }
         digest(&key.to_string())
     }
     fn review_context(&self) -> V {
-        json!({"finding":self.evidence, "worker_evidence":self.order["brief"],"scope_evidence":self.order["scopeEvidence"],
+        json!({"rolling_wave":self.order["wave"], "repair_checks":self.order["reviewRepair"]["checks"],"finding":self.evidence, "worker_evidence":self.order["brief"],"scope_evidence":self.order["scopeEvidence"],
             "acceptance":self.acceptance,"acceptance_evidence":self.order["acceptanceEvidence"]})
     }
     fn archive_experiment(&mut self) {
@@ -254,15 +320,29 @@ impl Item {
     fn scope_verified(&self) -> bool {
         !self.reviewed_scope.is_empty() && self.reviewed_scope == self.scope_key()
     }
+    fn feedback(&self) -> &str {
+        if self.failure.is_empty() {
+            self.order["recoveryContext"].as_str().unwrap_or_default()
+        } else {
+            &self.failure
+        }
+    }
     // A retry must begin from the task itself, never from a rejected substitute.
     fn restart_scope(&mut self) {
         self.report_checkpoint = None;
+        self.order
+            .as_object_mut()
+            .unwrap()
+            .remove("recoveryContext");
         self.order.as_object_mut().unwrap().remove("scopeBlocked");
         self.order.as_object_mut().unwrap().remove("needsBenchmark");
         self.failure.clear();
         self.project_goal = None;
         self.acceptance.clear();
         self.order["started"] = false.into();
+        if self.benchmark_repair.is_some() || self.order["report"]["benchmarkOnly"] == true {
+            self.focus = "feature".into();
+        }
     }
     fn block_scope(&mut self, reason: &str) {
         self.stage = Stage::Blocked;
@@ -273,10 +353,12 @@ impl Item {
         self.reconciling = None;
         self.check_input_at = None;
         self.pending = None;
-        self.patch.clear();
-        self.base.clear();
-        self.files.clear();
-        self.focus = "auto".into();
+        if !self.order["wave"].is_object() {
+            self.patch.clear();
+            self.base.clear();
+            self.files.clear();
+            self.focus = "auto".into();
+        }
         self.order["scopeBlocked"] = true.into();
         if let Some(fields) = self.order.as_object_mut() {
             fields.remove("brief");
@@ -292,11 +374,29 @@ impl Item {
         }
     }
     fn policy(&self) -> Result<Policy> {
-        Policy::new(if self.focus.is_empty() {
+        let mut policy = Policy::new(if self.focus.is_empty() {
             "validation"
         } else {
             &self.focus
-        })
+        })?;
+        if let Some(path) = &self.benchmark_repair {
+            ensure!(
+                self.focus == "feature"
+                    && self.id().starts_with("scan-repair-")
+                    && self.order["report"]["unblocks"].is_object()
+                    && git::is_generator(path),
+                "Invalid benchmark repair"
+            );
+            policy.benchmark_repair = Some(path.clone());
+        }
+        if let Some(paths) = self.order["wave"]["scope"].as_array() {
+            policy.wave_scope = paths
+                .iter()
+                .filter_map(V::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        Ok(policy)
     }
     fn id(&self) -> &str {
         self.order["id"].as_str().unwrap_or_default()
@@ -346,6 +446,10 @@ fn main() -> Result<()> {
     });
     match args.command {
         Action::Setup { dest } => return setup::install(&path, &dest),
+        Action::CheckLean { repo } => {
+            println!("{}", json!({"verification":lean::check(&repo)?}));
+            return Ok(());
+        }
         Action::Detect { repo } => {
             println!("{}", json!({"checks":project::checks(&repo)?}));
             return Ok(());
@@ -419,6 +523,7 @@ fn main() -> Result<()> {
 impl Config {
     fn validate(&self) -> Result<()> {
         let cfg = self;
+        ensure!(cfg.workers > 0, "workers must be a positive count");
         ensure!(
             cfg.repo.is_absolute()
                 && cfg.state.is_absolute()
@@ -458,7 +563,7 @@ impl Worker {
         cfg.validate()?;
         let lock = cfg.lock()?;
         let mut db = cfg.read()?;
-        db.active = None;
+        db.active.clear();
         for item in &mut db.items {
             if item.order["pullRequest"]["status"] == "publishing" {
                 item.order.as_object_mut().unwrap().remove("pullRequest");
@@ -483,7 +588,7 @@ impl Worker {
             if item.stage == Stage::Apply {
                 item.stage = Stage::Ready;
             }
-            // A pending approval must come from the currently selected reviewer.
+            // Only retain approvals from an independent reviewer.
             if item.stage == Stage::Ready
                 && ((cfg.auto_merge
                     && item.publication.is_none()
@@ -493,7 +598,9 @@ impl Worker {
                     || item.order["reports"]
                         .as_array()
                         .and_then(|reports| reports.iter().rev().find(|r| r["skill"] == "review"))
-                        .is_none_or(|r| r["model"] != agents::CLAUDE))
+                        .is_none_or(|r| {
+                            r["model"] != agents::CLAUDE && r["model"] != agents::SONNET
+                        }))
             {
                 item.stage = Stage::Checking;
                 item.revision += 1;
@@ -508,9 +615,11 @@ impl Worker {
         let cfg = Arc::new(cfg);
         let (c, d, s) = (cfg.clone(), db.clone(), stop.clone());
         let worker = std::thread::spawn(move || {
-            // The worker lock covers both loops until any in-flight jobs finish.
+            // One dispatcher owns publication and local Apply for this project.
+            // The file lock covers the scout and every job until they drain.
             let running = || !s.load(Ordering::Acquire) && !drain.exists();
             std::thread::scope(|scope| {
+                scope.spawn(|| cleanup::run(&c.repo, &d, &running));
                 scope.spawn(|| {
                     while running() {
                         if let Err(e) = engine::scout(&c, &d) {
@@ -521,15 +630,26 @@ impl Worker {
                     }
                 });
                 while running() {
-                    if let Err(e) = engine::tick(&c, &d) {
-                        eprintln!("{} worker: {e:#}", Utc::now());
-                        let mut state = d.lock().unwrap();
-                        state.active = None;
-                        if let Err(error) = c.save(&state) {
-                            eprintln!("{} saving state: {error:#}", Utc::now());
+                    match engine::tick(&c, &d) {
+                        Ok(Some((item, base))) => {
+                            let exclusive = item.stage == Stage::Apply || c.workers == 1;
+                            let (cfg, db) = (&c, &d);
+                            let run = move || {
+                                if let Err(e) = engine::advance(cfg, db, item, &base) {
+                                    eprintln!("{} worker: {e:#}", Utc::now());
+                                }
+                            };
+                            if exclusive {
+                                run();
+                            } else {
+                                scope.spawn(run);
+                            }
                         }
-                        drop(state);
-                        std::thread::sleep(Duration::from_secs(10));
+                        Ok(None) => {}
+                        Err(e) => {
+                            eprintln!("{} scheduler: {e:#}", Utc::now());
+                            std::thread::sleep(Duration::from_secs(10));
+                        }
                     }
                     std::thread::sleep(Duration::from_secs(2));
                 }

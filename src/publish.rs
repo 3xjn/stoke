@@ -17,6 +17,8 @@ pub struct Approval {
     pull: Option<Pull>,
     #[serde(default)]
     initial_wait: bool,
+    #[serde(default)]
+    game_gate: Option<PathBuf>,
 }
 
 pub fn approve(c: &Config, i: &mut Item, tree: String) {
@@ -34,6 +36,7 @@ pub fn approve(c: &Config, i: &mut Item, tree: String) {
         retry_at: Utc::now(),
         pull: None,
         initial_wait: false,
+        game_gate: c.game_benchmark.clone(),
     });
     i.order.as_object_mut().unwrap().remove("pullRequest");
 }
@@ -61,6 +64,19 @@ pub fn pending(c: &Config, i: &Item) -> bool {
 
 pub fn settling(c: &Config, i: &Item) -> bool {
     pending(c, i) && i.publication.as_ref().is_some_and(|a| a.initial_wait)
+}
+
+// Keep one auto-merge PR in flight per project. An approved sibling stays
+// local until the first PR settles and the dispatcher refreshes the base.
+pub fn next<'a>(c: &Config, db: &'a Db, now: DateTime<Utc>) -> Option<&'a Item> {
+    let polling = db.items.iter().any(|i| pending(c, i));
+    db.items.iter().find(|i| {
+        due(c, i, now)
+            && crate::wave::eligible(db,i)
+            && (!polling || pending(c, i))
+            && db.active_for(i.id()).is_none()
+            && board::waiting_for(db, i).is_empty()
+    })
 }
 
 pub fn busy(c: &Config, i: &Item) -> bool {
@@ -357,6 +373,9 @@ fn publish(c: &Config, i: &Item) -> Result<Outcome> {
         approval.base == i.base && approval.patch == digest(&i.patch),
         "Approval changed"
     );
+    if i.focus == "performance" && approval.game_gate != c.game_benchmark {
+        return Ok(Outcome::Stale);
+    }
     let branch = branch_name(i, approval, c.auto_merge);
     let owner = repo.split_once('/').unwrap().0;
     let endpoint = format!("repos/{repo}/pulls");
@@ -380,7 +399,7 @@ fn publish(c: &Config, i: &Item) -> Result<Outcome> {
         return receipt(c, repo, pr, None);
     }
     let (remote, base) = remote_base(&url, &c.branch)?;
-    if c.auto_merge && base != approval.base {
+    if (c.auto_merge || (i.focus == "performance" && c.game_benchmark.is_some())) && base != approval.base {
         return Ok(Outcome::Stale);
     }
     let root = remote.path();
@@ -439,19 +458,22 @@ pub fn process(c: &Config, d: &Shared, i: Item) -> Result<()> {
             .iter_mut()
             .find(|x| x.id() == i.id())
             .context("Missing task")?;
-        if !due(c, item, Utc::now()) {
+        if item.revision != i.revision || !due(c, item, Utc::now()) {
             return Ok(());
         }
         item.revision += 1;
         if !pending(c, item) {
             item.order["pullRequest"] = json!({"status":"publishing"});
         }
-        db.active = Some(json!({"id":i.id(),"title":i.title(),"stage":"publishing","model":""}));
-        c.save(&db)?;
+        db.set_active(json!({"id":i.id(),"title":i.title(),"stage":"publishing","model":""}));
+        if let Err(error) = c.save(&db) {
+            db.finish(i.id());
+            return Err(error);
+        }
     }
     let result = publish(c, &i);
     let mut db = d.lock().unwrap();
-    db.active = None;
+    db.finish(i.id());
     let item = db
         .items
         .iter_mut()
@@ -554,13 +576,29 @@ mod tests {
             branch: "main".into(),
             port: 4001,
             minutes: 30,
+            workers: 1,
             auto_pr: Some("example/demo".into()),
             auto_merge: false,
+            game_benchmark: None,
+            helium_execution: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
             available: settings::defaults(),
             state: root.to_owned(),
         })
+    }
+
+    #[test]
+    fn new_game_gate_invalidates_old_performance_approval() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = fixture(tmp.path())?;
+        let mut item = Item::new("old", "perf", String::new());
+        item.focus = "performance".into();
+        item.publish_to = c.auto_pr.clone();
+        approve(&c, &mut item, "tree".into());
+        c.game_benchmark = Some(tmp.path().join("driver.py"));
+        assert!(matches!(publish(&c, &item)?, Outcome::Stale));
+        Ok(())
     }
 
     #[test]
@@ -583,6 +621,40 @@ mod tests {
         assert!(!due(&c, &saved, Utc::now()));
         c.auto_pr = None;
         assert!(!due(&c, &saved, Utc::now()));
+        Ok(())
+    }
+
+    #[test]
+    fn two_approvals_wait_for_one_merge_at_a_time() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = fixture(tmp.path())?;
+        c.auto_merge = true;
+        c.workers = 2;
+        let mut db = Db::default();
+        for id in ["sdk", "rust"] {
+            let mut item = Item::new(id, id, String::new());
+            item.stage = Stage::Ready;
+            item.publish_to = c.auto_pr.clone();
+            item.reviewed_scope = item.scope_key();
+            approve(&c, &mut item, "tree".into());
+            db.items.push(item);
+        }
+        let now = Utc::now();
+        let first = db.items[1].publication.as_mut().unwrap();
+        first.pull = Some(Pull {
+            number: 1,
+            head: "head".into(),
+        });
+        first.retry_at = now + chrono::Duration::seconds(45);
+        assert!(next(&c, &db, now).is_none());
+        assert_eq!(
+            next(&c, &db, now + chrono::Duration::minutes(1))
+                .unwrap()
+                .id(),
+            "rust"
+        );
+        db.items[1].stage = Stage::Applied;
+        assert_eq!(next(&c, &db, now).unwrap().id(), "sdk");
         Ok(())
     }
 

@@ -242,6 +242,7 @@ mod tests {
             retry_at: Utc::now(),
             pull: Some(pull.clone()),
             initial_wait: true,
+            game_gate: None,
         };
         let pr = json!({
             "state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"stoke/fix-demo",

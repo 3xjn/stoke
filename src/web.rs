@@ -121,10 +121,25 @@ pub fn activity(c: &Config, db: &Db) -> V {
     } else {
         "idle"
     };
-    let mut v = json!({"engine":"stoke","version":env!("CARGO_PKG_VERSION"),"state":state,"updated":Utc::now(),"active":active,"queued":queued,
-    "pending":db.items.iter().filter(|i|matches!(i.stage,Stage::Ready|Stage::Blocked)).count(),
+    let pending = db
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(i.stage, Stage::Ready | Stage::Blocked)
+                && db.active_for(i.id()).is_none()
+                && board::waiting_for(db, i).is_empty()
+        })
+        .count();
+    let mut v = json!({"engine":"stoke","version":env!("CARGO_PKG_VERSION"),"state":state,"updated":Utc::now(),"workers":c.workers,"active":active,"queued":queued,
+    "pending":pending,
     "discovery":{"minutes":c.minutes,"next":db.next},"scans":db.scans});
-    if !db.discovery_error.is_empty() {
+    if let Some(roadmap) = wave::summary(db) {
+        v["roadmap"] = roadmap;
+    }
+    if db.cooling_down(Utc::now()) {
+        v["cooldown"] = json!(db.execution_cooldown);
+        v["error"] = "T3 missed multiple results. New runs will resume automatically after a short pause.".into();
+    } else if !db.discovery_error.is_empty() {
         v["cooldown"] = json!(db.next);
         v["error"] = db.discovery_error.clone().into()
     }
@@ -154,8 +169,37 @@ fn token(secret: &str, i: &Item, action: &str) -> String {
 
 fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
     let mut o = i.order.clone();
-    let active = db.active.as_ref().filter(|a| a["id"] == i.id());
-    board::annotate(i, active, &mut o);
+    let active = db.active_for(i.id());
+    let waiting = board::waiting_for(db, i);
+    board::annotate(i, active, &waiting, &mut o);
+    if !waiting.is_empty() && !matches!(i.stage, Stage::Applied | Stage::Archived | Stage::Clear) {
+        let names = waiting
+            .iter()
+            .map(|id| {
+                db.items
+                    .iter()
+                    .find(|x| x.id() == *id)
+                    .map_or(*id, |x| x.title())
+            })
+            .collect::<Vec<_>>();
+        let mut description = if names.len() == 1 {
+            format!("Waiting for “{}” to land on {}.", names[0], c.branch)
+        } else {
+            format!(
+                "Waiting for these cards to land on {}\n• {}",
+                c.branch,
+                names.join("\n• ")
+            )
+        };
+        let detail = o["description"].as_str().unwrap_or(&i.evidence);
+        if !detail.is_empty() && Some(detail) != i.order["report"]["evidence"].as_str() {
+            description.push_str("\n\n");
+            description.push_str(detail);
+        }
+        o["description"] = description.into();
+        o["waitingFor"] = json!(waiting);
+        return o;
+    }
     if !i.acceptance.is_empty() {
         o["acceptance"] = json!(i.acceptance);
     }
@@ -208,7 +252,7 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
                 }
                 .into();
         }
-        Stage::Ready if publish::busy(c, i) => {
+        Stage::Ready if active.is_some() || publish::busy(c, i) => {
             o["pullRequest"] = json!({"status":"publishing"});
             t["status"] = "testing".into();
         }
@@ -227,7 +271,7 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
                 t["message"]="Local changes overlap this patch or affect the index. Stoke will recheck automatically when the files change.".into();
             }
         }
-        Stage::Blocked => {
+        Stage::Blocked if active.is_none() => {
             t["status"] = "blocked".into();
             t["message"] = format!(
                 "{} Check Agent reports before retrying.",
@@ -244,12 +288,16 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
                 format!("Waiting for the {} branch.", c.branch)
             } else {
                 match active.and_then(|a| a["stage"].as_str()) {
+                    Some("investigating benchmark") => "Investigating the failed benchmark.".into(),
                     Some("testing") => "Testing in an isolated copy.".into(),
                     Some("review") => "Independent review in progress.".into(),
                     Some("resolving") => {
                         "Reconciling the fix with local edits in an isolated copy.".into()
                     }
                     Some("repair") => format!("Repair attempt {} of 2.", i.attempts.max(1)),
+                    Some("reconnecting") => {
+                        "Reconnecting to the existing T3 task automatically.".into()
+                    }
                     Some("execute") => "Working on the requested task.".into(),
                     Some("selecting checks") => {
                         "Checking whether the project can verify this task.".into()
@@ -269,9 +317,44 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
     o
 }
 
+// A malformed repair response can leave the previous rejected patch on
+// disk. Keep the reviewer's feedback attached to that patch until replaced.
+fn retry_stage(item: &mut Item) -> Stage {
+    if let Some(saved) = &mut item.report_checkpoint {
+        saved.attempts = 0;
+        return Stage::Queued;
+    }
+    if item.reconciling.is_some() || item.pending.is_some() || item.patch.is_empty() {
+        return Stage::Queued;
+    }
+    if !item.order["adoptedCommits"].is_array()
+        && let Some(reason) = item.order["reports"].as_array().and_then(|reports| {
+            reports
+                .iter()
+                .rev()
+                .take_while(|r| !matches!(r["skill"].as_str(), Some("execute" | "review")))
+                .filter(|r| r["skill"] == "check")
+                .filter_map(|r| r["summary"].as_str())
+                .find(|s| s.starts_with("Independent review rejected the fix:"))
+        })
+    {
+        item.failure = reason.to_owned();
+        return Stage::Queued;
+    }
+    Stage::Checking
+}
+
 fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -> Result<()> {
     let mut db = d.lock().unwrap();
     ensure!(!c.state.join("drain").exists(), "draining");
+    ensure!(db.active_for(id).is_none(), "Task already running");
+    ensure!(
+        db.items
+            .iter()
+            .find(|i| i.id() == id)
+            .is_some_and(|i| board::waiting_for(&db, i).is_empty()),
+        "Waiting for prerequisites to land"
+    );
     let item = db
         .items
         .iter_mut()
@@ -308,19 +391,8 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
             if item.order["scopeBlocked"] == true {
                 item.restart_scope();
             }
-            if let Some(saved) = &mut item.report_checkpoint {
-                saved.attempts = 0;
-            }
             item.attempts = 0;
-            item.stage = if item.report_checkpoint.is_some()
-                || item.reconciling.is_some()
-                || item.pending.is_some()
-                || item.patch.is_empty()
-            {
-                Stage::Queued
-            } else {
-                Stage::Checking
-            };
+            item.stage = retry_stage(item);
         }
         _ => anyhow::bail!("unavailable"),
     }
@@ -331,6 +403,181 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
     }
     Ok(())
 }
+const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+
+fn preview_mime(ext: &str) -> Option<&'static str> {
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+fn safe_preview_file(file: &str) -> Option<&'static str> {
+    if file.is_empty()
+        || file.len() > 160
+        || file.starts_with('.')
+        || file.contains("..")
+        || !file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let (_, ext) = file.rsplit_once('.')?;
+    preview_mime(ext)
+}
+
+fn valid_preview_bytes(ext: &str, bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_PREVIEW_BYTES {
+        return false;
+    }
+    match ext {
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => {
+            bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+        }
+        "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "svg" => {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return false;
+            };
+            let lower = text.to_ascii_lowercase();
+            if !lower.contains("<svg") {
+                return false;
+            }
+            for banned in [
+                "<script",
+                "javascript:",
+                "<foreignobject",
+                "<iframe",
+                "<embed",
+                "<object",
+                "data:text/html",
+            ] {
+                if lower.contains(banned) {
+                    return false;
+                }
+            }
+            !regex::Regex::new(r"(?i)[\s/]on[a-z]+\s*=")
+                .unwrap()
+                .is_match(text)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn collect_preview(c: &Config, item: &mut Item, dir: &Path) {
+    let preview_dir = dir.join(".stoke-preview");
+    let Ok(dir_meta) = fs::symlink_metadata(&preview_dir) else {
+        return;
+    };
+    if !dir_meta.file_type().is_dir() {
+        return;
+    }
+    let found = ["png", "jpg", "jpeg", "webp", "svg"]
+        .into_iter()
+        .find_map(|ext| {
+            let path = preview_dir.join(format!("preview.{ext}"));
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_PREVIEW_BYTES {
+                return None;
+            }
+            let bytes = fs::read(&path).ok()?;
+            valid_preview_bytes(ext, &bytes).then_some((ext, bytes))
+        });
+    let Some((ext, bytes)) = found else {
+        return;
+    };
+    let dest_dir = c.state.join("previews");
+    if fs::create_dir_all(&dest_dir).is_err() {
+        return;
+    }
+    let safe_id: String = item
+        .id()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .take(80)
+        .collect();
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let filename = format!("{safe_id}-{}.{}", &hash[..10], ext);
+    if fs::write(dest_dir.join(&filename), &bytes).is_err() {
+        return;
+    }
+    if let Some(old) = item.order["preview"]["file"].as_str()
+        && old != filename
+        && safe_preview_file(old).is_some()
+    {
+        let _ = fs::remove_file(dest_dir.join(old));
+    }
+    let caption = {
+        let cap_path = preview_dir.join("caption.txt");
+        fs::symlink_metadata(&cap_path)
+            .ok()
+            .filter(|m| m.file_type().is_file() && m.len() <= 2048)
+            .and_then(|_| fs::read_to_string(&cap_path).ok())
+            .map(|raw| {
+                raw.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+    };
+    let mut entry = json!({ "file": filename });
+    if let Some(caption) = caption {
+        entry["caption"] = caption.into();
+    }
+    item.order["preview"] = entry;
+}
+
+fn serve_preview(req: Request, c: &Config, file: &str) -> Result<()> {
+    let Some(mime) = safe_preview_file(file) else {
+        return respond(req, 404, V::Null);
+    };
+    let path = c.state.join("previews").join(file);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return respond(req, 404, V::Null);
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_PREVIEW_BYTES {
+        return respond(req, 404, V::Null);
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return respond(req, 404, V::Null);
+    };
+    let mut response = Response::from_data(bytes).with_status_code(200);
+    for (k, v) in [
+        ("Content-Type", mime),
+        ("Cache-Control", "public, max-age=86400, immutable"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Access-Control-Allow-Origin", "t3code://app"),
+        ("Cross-Origin-Resource-Policy", "cross-origin"),
+    ] {
+        response.add_header(Header::from_bytes(k, v).unwrap());
+    }
+    if mime == "image/svg+xml" {
+        response.add_header(
+            Header::from_bytes(
+                "Content-Security-Policy",
+                "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
+            )
+            .unwrap(),
+        );
+    }
+    req.respond(response)?;
+    Ok(())
+}
+
 pub(crate) fn respond(req: Request, code: u16, data: V) -> Result<()> {
     let mut response = Response::from_string(data.to_string()).with_status_code(code);
     for (k, v) in [
@@ -419,6 +666,9 @@ pub fn handle(mut req: Request, c: &Config, d: &Shared, secret: &str) -> Result<
                 ),
             )
         }
+        (Method::Get, ["", "api", "history", "preview", file]) => {
+            return serve_preview(req, c, file);
+        }
         (Method::Get, ["", "api", "history", "commit", sha])
             if (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()) =>
         {
@@ -450,6 +700,97 @@ pub fn handle(mut req: Request, c: &Config, d: &Shared, secret: &str) -> Result<
 mod tests {
     use super::*;
     #[test]
+    fn retries_repair_the_rejected_candidate_only_until_it_is_replaced() {
+        let mut item = Item::new("id", "test", String::new());
+        item.patch = "old".into();
+        let rejection = "Independent review rejected the fix: a skipped loop passes the test";
+        item.report("execute", "worker", "first proposal");
+        item.report("check", "Stoke", rejection);
+        item.report(
+            "check",
+            "Stoke",
+            "Missing or invalid verification in provider reply",
+        );
+        assert_eq!(retry_stage(&mut item), Stage::Queued);
+        assert_eq!(item.failure, rejection);
+        item.order["adoptedCommits"] = json!(["commit"]);
+        assert_eq!(retry_stage(&mut item), Stage::Checking);
+        item.order.as_object_mut().unwrap().remove("adoptedCommits");
+        item.patch = "new".into();
+        item.report("execute", "worker", "second proposal");
+        assert_eq!(retry_stage(&mut item), Stage::Checking);
+    }
+
+    #[test]
+    fn recovering_parent_waits_without_review_or_backlog_actions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let c: Config = serde_json::from_value(json!({
+            "repo":root.path(),"state":root.path(),"name":"demo","repository":"demo",
+            "port":3939,"branch":"main","minutes":30
+        }))?;
+        let mut db = c.read()?;
+        let mut parent = Item::new("optimization", "Optimization", "Speed up loops".into());
+        parent.stage = Stage::Blocked;
+        parent.patch = "saved patch".into();
+        let retry = token("secret", &parent, "retry-recovery");
+        let mut child = Item::new("benchmark", "Verify loop workload", String::new());
+        child.order["report"] = json!({"unblocks":{"id":parent.id(),"revision":parent.revision}});
+        db.items = vec![parent, child];
+        let card = view(&c, &db, &db.items[0], "secret", "tip");
+        assert_eq!(card["boardStage"], "backlog");
+        assert_eq!(card["waitingFor"], json!(["benchmark"]));
+        assert_eq!(
+            card["description"],
+            "Waiting for “Verify loop workload” to land on main.\n\nSpeed up loops"
+        );
+        assert!(card["workStatus"].is_null() && card["transfer"].is_null());
+        assert!(card["backlog"].is_null() && card["manualCard"].is_null());
+        assert_eq!(activity(&c, &db)["pending"], 0);
+        assert_eq!(board::positions(&db), vec![None, Some(1)]);
+        let shared = Arc::new(Mutex::new(db));
+        let err = action(
+            &c,
+            &shared,
+            "secret",
+            "optimization",
+            "retry-recovery",
+            &retry,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Waiting for prerequisites"));
+        Ok(())
+    }
+
+    #[test]
+    fn unmet_dependencies_are_backlog_not_failed_transfers() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let c: Config = serde_json::from_value(json!({
+            "repo":root.path(),"state":root.path(),"name":"demo","repository":"demo",
+            "port":3939,"branch":"main","minutes":30
+        }))?;
+        let mut db = c.read()?;
+        db.items
+            .push(Item::new("rust", "Rust frontend", String::new()));
+        db.items.push(Item::new("sdk", "Roblox SDK", String::new()));
+        let mut item = Item::new("bindings", "Bindings", "Build bindings".into());
+        item.order["report"] = json!({"evidence":"Build bindings"});
+        item.order["dependsOn"] = json!(["rust", "sdk"]);
+        let card = view(&c, &db, &item, "secret", "tip");
+        assert_eq!(card["boardStage"], "backlog");
+        assert_eq!(card["waitingFor"], json!(["rust", "sdk"]));
+        assert_eq!(
+            card["description"],
+            "Waiting for these cards to land on main\n• Rust frontend\n• Roblox SDK"
+        );
+        assert!(card["workStatus"].is_null() && card["transfer"].is_null());
+        db.set_active(json!({"id":"sdk", "stage":"reconnecting"}));
+        let sdk = view(&c, &db, &db.items[1], "secret", "tip");
+        assert_eq!(sdk["workStatus"], "reconnecting");
+        assert_eq!(sdk["boardStage"], "working");
+        Ok(())
+    }
+
+    #[test]
     fn an_approval_is_specific_to_one_action_and_one_version() {
         let mut i = Item::new("order", "title", "evidence".into());
         i.patch = "original".into();
@@ -473,6 +814,54 @@ mod tests {
         assert_ne!(approval, token("secret", &i, "apply"));
     }
     #[test]
+    fn two_workers_and_scout_keep_distinct_activity_and_approvals() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let c: Config = serde_json::from_value(json!({
+            "repo":root.path(),"state":root.path(),"name":"demo","repository":"demo",
+            "port":3939,"branch":"main","minutes":30,"workers":2
+        }))?;
+        let mut db = c.read()?;
+        let mut first = Item::new("first", "First", String::new());
+        first.order["threadId"] = "thread-a".into();
+        let mut second = Item::new("second", "Second", String::new());
+        second.order["threadId"] = "thread-b".into();
+        second.stage = Stage::Blocked;
+        let approval = token("secret", &second, "retry-recovery");
+        db.items = vec![second, first, Item::new("next", "Next", String::new())];
+        db.set_active(json!({"id":"first","title":"First","stage":"review","model":"a"}));
+        db.set_active(
+            json!({"id":"second","title":"Second","stage":"investigating benchmark","model":"b"}),
+        );
+        db.scouting = Some(json!({"id":"schedule","stage":"schedule","title":"Scan","model":"c"}));
+
+        let status = activity(&c, &db);
+        assert_eq!(status["workers"], 2);
+        let jobs = status["active"].as_array().unwrap();
+        assert_eq!(jobs.len(), 3);
+        let task = |id: &str| jobs.iter().find(|a| a["id"] == id).unwrap();
+        assert_eq!(task("first")["threadId"], "thread-a");
+        assert_eq!(task("second")["threadId"], "thread-b");
+        assert_eq!(task("schedule")["stage"], "schedule");
+        assert_eq!(status["queued"], json!([{"id":"next","title":"Next"}]));
+        assert_eq!(status["pending"], 0);
+        let diagnosis = view(&c, &db, &db.items[0], "secret", "base");
+        assert_eq!(diagnosis["boardStage"], "working");
+        assert!(diagnosis["transfer"].get("retry").is_none());
+        assert_eq!(
+            view(&c, &db, &db.items[1], "secret", "base")["workStatus"],
+            "review"
+        );
+
+        let shared = Arc::new(Mutex::new(db));
+        let retry = || action(&c, &shared, "secret", "second", "retry-recovery", &approval);
+        assert!(retry().is_err());
+        shared.lock().unwrap().finish("second");
+        retry()?;
+        assert!(c.read()?.active_for("first").is_some());
+        Ok(())
+    }
+
+    #[test]
     fn retry_does_not_authorize_apply_and_survives_restart() -> Result<()> {
         let root = tempfile::tempdir()?;
         let c = Config {
@@ -483,8 +872,11 @@ mod tests {
             branch: "main".into(),
             port: 3939,
             minutes: 30,
+            workers: 1,
             auto_pr: None,
             auto_merge: false,
+            game_benchmark: None,
+            helium_execution: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
             available: settings::defaults(),
@@ -505,6 +897,80 @@ mod tests {
         let db = c.read()?;
         assert_eq!(db.items[0].stage, Stage::Queued);
         assert_eq!(db.items[0].attempts, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_collection_validates_formats_sanitizes_svg_and_blocks_traversal() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let work = tempfile::tempdir()?;
+        let c: Config = serde_json::from_value(json!({
+            "repo":root.path(),"state":root.path(),"name":"demo","repository":"demo",
+            "port":3939,"branch":"main","minutes":30
+        }))?;
+        let mut item = Item::new("report-abc123", "Render textured quad", String::new());
+
+        // Safe filename checks
+        assert_eq!(safe_preview_file("report-abc123-deadbeef01.png"), Some("image/png"));
+        assert_eq!(safe_preview_file("demo.svg"), Some("image/svg+xml"));
+        assert_eq!(safe_preview_file("../escape.png"), None);
+        assert_eq!(safe_preview_file(".hidden.png"), None);
+        assert_eq!(safe_preview_file("sub/file.png"), None);
+        assert_eq!(safe_preview_file("index.html"), None);
+
+        // Reject invalid PNG magic bytes
+        fs::create_dir_all(work.path().join(".stoke-preview"))?;
+        fs::write(work.path().join(".stoke-preview/preview.png"), b"not a png")?;
+        collect_preview(&c, &mut item, work.path());
+        assert!(item.order.get("preview").is_none());
+
+        // Reject unsafe SVG with script or event handler
+        fs::remove_file(work.path().join(".stoke-preview/preview.png"))?;
+        fs::write(
+            work.path().join(".stoke-preview/preview.svg"),
+            "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+        )?;
+        collect_preview(&c, &mut item, work.path());
+        assert!(item.order.get("preview").is_none());
+        fs::write(
+            work.path().join(".stoke-preview/preview.svg"),
+            "<svg onload='alert(1)'></svg>",
+        )?;
+        collect_preview(&c, &mut item, work.path());
+        assert!(item.order.get("preview").is_none());
+
+        // Accept valid PNG + caption
+        fs::remove_file(work.path().join(".stoke-preview/preview.svg"))?;
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        fs::write(work.path().join(".stoke-preview/preview.png"), png)?;
+        fs::write(
+            work.path().join(".stoke-preview/caption.txt"),
+            "  Textured   PS2   corridor\nrendered at 160x120  ",
+        )?;
+        collect_preview(&c, &mut item, work.path());
+        let first_file = item.order["preview"]["file"]
+            .as_str()
+            .expect("preview file")
+            .to_owned();
+        assert!(first_file.starts_with("report-abc123-"));
+        assert!(first_file.ends_with(".png"));
+        assert_eq!(
+            item.order["preview"]["caption"],
+            "Textured PS2 corridor rendered at 160x120"
+        );
+        assert_eq!(fs::read(root.path().join("previews").join(&first_file))?, png);
+
+        // Updating preview removes old preview file
+        let png2 = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR2";
+        fs::write(work.path().join(".stoke-preview/preview.png"), png2)?;
+        collect_preview(&c, &mut item, work.path());
+        let second_file = item.order["preview"]["file"].as_str().unwrap().to_owned();
+        assert_ne!(first_file, second_file);
+        assert!(!root.path().join("previews").join(&first_file).exists());
+        assert_eq!(
+            fs::read(root.path().join("previews").join(&second_file))?,
+            png2
+        );
         Ok(())
     }
 }

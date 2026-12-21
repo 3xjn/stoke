@@ -127,13 +127,13 @@ index 00000000..d7a34f53
 +});
 diff --git a/apps/server/stoke.mjs b/apps/server/stoke.mjs
 new file mode 100644
-index 0000000..5bc4b2b
+index 00000000..d7b7d9cb
 --- /dev/null
 +++ b/apps/server/stoke.mjs
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,226 @@
 +// Single-request host client. Use T3's short-lived local CLI session, never an agent's credentials.
-+import { launchMessage } from "./stoke-prompt.mjs";
 +import * as NodeFS from "node:fs";
++import { launchMessage } from "./stoke-prompt.mjs";
 +import * as NodePath from "node:path";
 +import * as NodeStreamConsumers from "node:stream/consumers";
 +import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -172,7 +172,33 @@ index 0000000..5bc4b2b
 +  }
 +}
 +
++function finalJson(thread, item, runId) {
++  if (
++    thread.status !== "completed" ||
++    thread.latestRunId !== runId ||
++    thread.activeRunId !== null ||
++    thread.pendingRequestCount !== 0 ||
++    item?.sourceThreadId !== thread.threadId ||
++    item.runId !== runId ||
++    item.visibility !== "local" ||
++    item.type !== "assistant_message" ||
++    item.createdBy !== "agent" ||
++    item.creationSource !== "provider" ||
++    item.senderThreadId != null ||
++    item.status !== "completed" ||
++    item.textTruncated !== false ||
++    typeof item.text !== "string"
++  ) return null;
++  try {
++    const value = JSON.parse(item.text);
++    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
++  } catch {
++    return null;
++  }
++}
++
 +function request(input) {
++  const plainJson = input.plainJson === true;
 +  if (input.action === "launch") {
 +    requireFields(input, [
 +      "repo",
@@ -186,7 +212,7 @@ index 0000000..5bc4b2b
 +    ]);
 +    if (!/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(input.base))
 +      throw new Error("Expected a full commit ID");
-+    if (!input.outputSchema || input.outputSchema.type !== "object")
++    if (!plainJson && input.outputSchema?.type !== "object")
 +      throw new Error("Expected an object output schema");
 +    return Effect.fn("stoke.launch")(function* (tools) {
 +      const project = yield* resolveProject(tools, input.repo);
@@ -206,7 +232,7 @@ index 0000000..5bc4b2b
 +          title: input.title,
 +          message: launchMessage(input.message),
 +          clientRequestId: input.requestId,
-+          outputSchema: input.outputSchema,
++          ...(plainJson ? {} : { outputSchema: input.outputSchema }),
 +          modelSelection: { instanceId: input.provider, model: input.model },
 +          runtimeMode: "auto",
 +          workspaceStrategy: {
@@ -220,28 +246,101 @@ index 0000000..5bc4b2b
 +      );
 +    });
 +  }
-+  if (input.action !== "wait") throw new Error("Expected launch or wait");
++  if (input.action === "recover") {
++    requireFields(input, ["threadId"]);
++    return Effect.fn("stoke.recover")(function* (tools) {
++      const { thread, recentRuns } = yield* tools.call(
++        "t3_thread_read",
++        { threadId: input.threadId, limit: 1, runLimit: 50 },
++        OrchestratorMcpThreadReadResult,
++      );
++      const first = recentRuns.find((run) => run.ordinal === 1);
++      if (
++        !first ||
++        thread.threadId !== input.threadId ||
++        thread.createdBy !== "agent" ||
++        thread.creationSource !== "mcp" ||
++        !thread.title.startsWith("Stoke · ") ||
++        !/^stoke\/run-[0-9a-f]{32}$/.test(thread.branch ?? "") ||
++        !thread.worktreePath
++      ) return { recoverable: false };
++      const probe = yield* request({
++        action: "wait",
++        threadId: thread.threadId,
++        runId: first.runId,
++        plainJson,
++        probe: true,
++      })(tools);
++      if (probe.branch !== thread.branch || probe.worktreePath !== thread.worktreePath)
++        return { recoverable: false };
++      return { ...probe, recoverable: true, runId: first.runId };
++    });
++  }
++  if (input.action !== "wait") throw new Error("Expected launch, wait or recover");
 +  requireFields(input, ["threadId", "runId"]);
 +  const { threadId, runId } = input;
 +  return Effect.fn("stoke.wait")(function* (tools) {
-+    const result = yield* tools.call(
-+      "t3_thread_wait",
-+      { threadId, runId, timeoutMs: input.probe === true ? 1 : 30_000 },
-+      OrchestratorMcpThreadWaitResult,
-+    );
-+    const { thread } = yield* tools.call(
++    const wait = (timeoutMs, untilOutput) =>
++      tools.call(
++        "t3_thread_wait",
++        { threadId, runId, timeoutMs, untilDelegatedWorkSettled: true, untilOutput },
++        OrchestratorMcpThreadWaitResult,
++      );
++    const probe = input.probe === true;
++    let result = yield* wait(probe ? 1 : 30_000, false);
++    // A background wake submits to the original schema-bearing run. Allow a
++    // bounded late submission without waiting forever on a missing result.
++    if (!plainJson && !probe && !result.timedOut && result.status === "completed" && result.output == null) {
++      result = yield* wait(10_000, true);
++      if (result.timedOut) result = yield* wait(1, false);
++    }
++    if (result.threadId !== threadId)
++      return yield* Effect.fail(new Error("Unexpected Stoke wait thread"));
++    const readFinal = plainJson && !result.timedOut && result.status === "completed" &&
++      result.output == null && (!result.resultRun || result.resultRun.status === "completed");
++    const { thread, items } = yield* tools.call(
 +      "t3_thread_read",
-+      { threadId, limit: 1, runLimit: 1 },
++      { threadId, limit: 1, runLimit: 1, ...(readFinal ? { view: "messages", maxCharsPerItem: 20000 } : {}) },
 +      OrchestratorMcpThreadReadResult,
 +    );
++    if (plainJson && (result.runId !== runId || thread.threadId !== threadId))
++      return yield* Effect.fail(new Error("Unexpected Stoke result owner"));
++    const output = result.output ??
++      (readFinal ? finalJson(thread, items[0], result.resultRun?.runId ?? runId) : null);
++    // Keep completed background chats in the collapsed Done shelf. Inbox links
++    // still work, and a failed organization request must never lose a result.
++    if (
++      !probe &&
++      result.status === "completed" &&
++      !result.timedOut &&
++      thread.threadId === threadId &&
++      thread.latestRunId === (result.resultRun?.runId ?? runId) &&
++      output != null &&
++      thread.status === "completed" &&
++      thread.activeRunId === null &&
++      thread.pendingRequestCount === 0 &&
++      thread.createdBy === "agent" &&
++      thread.creationSource === "mcp" &&
++      thread.title.startsWith("Stoke · ") &&
++      /^stoke\/run-[0-9a-f]{32}$/.test(thread.branch ?? "") &&
++      !thread.archived &&
++      !thread.settled &&
++      !thread.snoozed &&
++      !thread.pinned
++    ) {
++      yield* tools
++        .call("t3_thread_organize", { threadId, action: "settle" }, Schema.Unknown)
++        .pipe(Effect.ignore());
++    }
 +    return {
 +      status: result.status,
++      resultRun: result.resultRun,
 +      timedOut: result.timedOut,
-+      output: result.output ?? null,
++      output,
 +      worktreePath: thread.worktreePath,
 +      branch: thread.branch,
 +      latestRunId: thread.latestRunId,
-+      waitingForInput: thread.activeRunId === runId && thread.pendingRequestCount > 0,
++      waitingForInput: thread.activeRunId !== null && thread.pendingRequestCount > 0,
 +    };
 +  });
 +}
@@ -372,10 +471,10 @@ index 0000000..8b00a79
 +];
 diff --git a/apps/web/src/projectExtensions/stoke/Board.tsx b/apps/web/src/projectExtensions/stoke/Board.tsx
 new file mode 100644
-index 0000000..89b375f
+index 0000000..2b6e43b
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/Board.tsx
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,370 @@
 +import { T, useGT, useMessages } from "gt-react";
 +import { ArrowUpIcon, CheckIcon, ChevronDownIcon, PlusIcon, Undo2Icon } from "lucide-react";
 +import { useState, type ComponentType } from "react";
@@ -589,7 +688,7 @@ index 0000000..89b375f
 +              {busy === "complete" ? <Spinner /> : <CheckIcon />}
 +              <T>Mark done</T>
 +            </Button>
-+            {!card.priority && (
++            {!card.priority && !card.waitingFor?.length && (
 +              <Button disabled={disabled} onClick={() => update("start")}>
 +                {busy === "start" ? <Spinner /> : <ArrowUpIcon />}
 +                <T>Run next</T>
@@ -686,7 +785,9 @@ index 0000000..89b375f
 +                  <span className="block text-sm leading-5 font-medium wrap-anywhere">
 +                    {cardTitle(card)}
 +                  </span>
-+                  {card.backlog ? (
++                  {card.waitingFor?.length ? (
++                    <Status issue={card} />
++                  ) : card.backlog ? (
 +                    card.priority ? (
 +                      <Badge variant="info">
 +                        <T>Prioritized</T>
@@ -746,10 +847,10 @@ index 0000000..89b375f
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
 new file mode 100644
-index 0000000..c3fe0aa
+index 0000000..e71d193
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,1739 @@
+@@ -0,0 +1,1766 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -766,7 +867,7 @@ index 0000000..c3fe0aa
 +import { usePrimaryEnvironmentId } from "~/state/environments";
 +import { serverEnvironment } from "~/state/server";
 +import { ProjectFavicon, type ProjectFaviconProject } from "../../components/ProjectFavicon";
-+import { T, useGT, useMessages } from "gt-react";
++import { part, plural, T, useGT, useMessages } from "gt-react";
 +import {
 +  CheckIcon,
 +  ChevronDownIcon,
@@ -1304,6 +1405,8 @@ index 0000000..c3fe0aa
 +      return <T>Retry queued</T>;
 +    case "resume":
 +      return <T>Resume queued</T>;
++    case "reconnecting":
++      return <T>Reconnecting to T3</T>;
 +    case "apply":
 +      return <T>Apply queued</T>;
 +    case "execute":
@@ -1525,10 +1628,26 @@ index 0000000..c3fe0aa
 +}
 +
 +function IssueStatus({ issue }: { issue: Issue }) {
++  const gt = useGT();
++  const count = issue.waitingFor?.length;
++  if (count) {
++    return (
++      <Badge variant="secondary">
++        {gt`${plural(
++          { count },
++          {
++            one: part`Waiting for ${{ count }} card`,
++            other: part`Waiting for ${{ count }} cards`,
++          },
++        )}`}
++      </Badge>
++    );
++  }
 +  if (issue.workStatus) {
 +    const warning = issue.workStatus === "blocked" || issue.workStatus === "input";
++    const neutral = issue.boardStage === "backlog" || issue.workStatus === "reconnecting";
 +    return (
-+      <Badge variant={warning ? "warning" : issue.boardStage === "backlog" ? "secondary" : "info"}>
++      <Badge variant={warning ? "warning" : neutral ? "secondary" : "info"}>
 +        <WorkLabel status={issue.workStatus} />
 +      </Badge>
 +    );
@@ -1943,7 +2062,9 @@ index 0000000..c3fe0aa
 +                : run?.stage === "merge"
 +                  ? gt`Merging`
 +                  : run
-+                    ? gt`Working`
++                    ? run.stage === "reconnecting"
++                      ? gt`Reconnecting to T3`
++                      : gt`Working`
 +                    : data.state === "unknown"
 +                      ? gt`Status unknown`
 +                      : data.pending
@@ -1989,7 +2110,9 @@ index 0000000..c3fe0aa
 +                <span
 +                  className={cn(
 +                    "size-1.5 rounded-full",
-+                    run && !paused ? "bg-success" : "bg-muted-foreground/60",
++                    run && !paused && run.stage !== "reconnecting"
++                      ? "bg-success"
++                      : "bg-muted-foreground/60",
 +                  )}
 +                />
 +                {label}
@@ -2070,6 +2193,11 @@ index 0000000..c3fe0aa
 +              <p className="text-sm font-medium wrap-anywhere">
 +                {task.report?.title ?? issueTitle(task.title)}
 +              </p>
++              {task.stage === "reconnecting" && (
++                <Badge variant="secondary">
++                  <WorkLabel status="reconnecting" />
++                </Badge>
++              )}
 +              {task.model && <p className="text-xs text-muted-foreground">{task.model}</p>}
 +              {task.threadId && <OpenThread threadId={task.threadId} />}
 +              {task.report && <ReportSource report={task.report} />}
@@ -2491,10 +2619,10 @@ index 0000000..c3fe0aa
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/history.ts b/apps/web/src/projectExtensions/stoke/history.ts
 new file mode 100644
-index 0000000..ce986fd
+index 0000000..ef4e46d
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/history.ts
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,246 @@
 +import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 +import * as Effect from "effect/Effect";
 +import { Atom } from "effect/reactivity";
@@ -2535,12 +2663,14 @@ index 0000000..ce986fd
 +const Order = Schema.Struct({
 +  boardStage: Schema.optional(Schema.Literals(["backlog", "working", "review", "done"])),
 +  queuePosition: Schema.optional(Schema.Int),
++  waitingFor: Schema.optional(Schema.Array(Schema.String)),
 +  workStatus: Schema.optional(
 +    Schema.NullOr(
 +      Schema.Literals([
 +        "recheck",
 +        "retry",
 +        "resume",
++        "reconnecting",
 +        "apply",
 +        "execute",
 +        "repair",

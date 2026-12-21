@@ -281,6 +281,42 @@ pub fn feature_checks(
     Ok(FeatureChecks { suites, tests })
 }
 
+pub fn milestone_checks(dir: &Path, touched: &[String]) -> Result<Vec<Vec<String>>> {
+    let mut suites = checks(dir)?;
+    if dir.join(".stoke.json").is_file() || !dir.join("Cargo.toml").is_file() || touched.is_empty()
+    {
+        return Ok(suites);
+    }
+    let all = packages(dir)?;
+    let mut affected = std::collections::BTreeSet::new();
+    for path in touched {
+        if let Some((_, name)) = all
+            .iter()
+            .find(|(root, _)| Path::new(path).starts_with(root))
+        {
+            affected.insert(name.as_str());
+        }
+    }
+    if affected.is_empty() || affected.len() == all.len() {
+        return Ok(suites);
+    }
+    if let Some(pos) = suites
+        .iter()
+        .position(|cmd| cmd.first().is_some_and(|p| p == "cargo"))
+    {
+        suites.remove(pos);
+    }
+    let locked = dir.join("Cargo.lock").is_file();
+    for name in affected {
+        let mut args = vec!["cargo".into(), "test".into(), "-p".into(), name.to_owned()];
+        if locked {
+            args.push("--locked".into());
+        }
+        suites.push(args);
+    }
+    Ok(suites)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +350,35 @@ mod tests {
             fs::write(&custom, bad)?;
             assert!(checks(root).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn milestone_checks_narrow_cargo_workspace_to_touched_crates() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"2\"\n",
+        )?;
+        for name in ["a", "b"] {
+            let pkg = root.join("crates").join(name);
+            fs::create_dir_all(pkg.join("src"))?;
+            fs::write(
+                pkg.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            )?;
+            fs::write(pkg.join("src/lib.rs"), "")?;
+        }
+        let narrowed = milestone_checks(root, &["crates/a/src/lib.rs".into()])?;
+        assert_eq!(narrowed, vec![vec!["cargo", "test", "-p", "a"]]);
+        let all = milestone_checks(
+            root,
+            &["crates/a/src/lib.rs".into(), "crates/b/src/lib.rs".into()],
+        )?;
+        assert_eq!(all, vec![vec!["cargo", "test", "--workspace"]]);
+        let none = milestone_checks(root, &[])?;
+        assert_eq!(none, vec![vec!["cargo", "test", "--workspace"]]);
         Ok(())
     }
 }

@@ -151,7 +151,7 @@ pub fn run(c: &Config, d: &Shared, item: &mut Item, base: &str, policy: &Policy)
         return Ok(());
     }
     if item.check_input_at.is_none() {
-        progress(c, d, item.id(), item.title(), "resolving", agents::SONNET)?
+        progress(c, d, item.id(), item.title(), "resolving", c.execution_model().1)?
     }
     let work = git::checkout(&c.repo, &item.base)?;
     let dir = work.path();
@@ -240,7 +240,7 @@ pub fn run(c: &Config, d: &Shared, item: &mut Item, base: &str, policy: &Policy)
         for (file, s) in sources {
             fs::write(dir.join(file), s)?
         }
-        item.report("resolution", agents::SONNET, summary);
+        item.report("resolution", c.execution_model().1, summary);
     }
     let (combined, _) = git::diff(dir, &item.base, policy)?;
     let res = resolve::prepare(&c.repo, &item.base, policy, &local, &combined, &item.patch)?;
@@ -251,7 +251,7 @@ pub fn run(c: &Config, d: &Shared, item: &mut Item, base: &str, policy: &Policy)
     context["conflict_resolution"] =
         json!({"original":item.patch,"local":local,"incremental":res.delta});
     let before = git::checkout(&c.repo, &item.base)?;
-    let reason = agents::review(
+    let (reviewer, reason) = agents::review(
         before.path(),
         item.title(),
         &item.evidence,
@@ -270,7 +270,7 @@ pub fn run(c: &Config, d: &Shared, item: &mut Item, base: &str, policy: &Policy)
         "Stoke",
         &format!("With local changes: {measurement}"),
     );
-    item.report("review", agents::CLAUDE, &reason);
+    item.report("review", reviewer, &reason);
     item.order["measurement"] = json!(format!("With local edits: {measurement}"));
     item.resolution = Some(res);
     item.reconciling = None;

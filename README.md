@@ -10,11 +10,16 @@
   <a href="docs/guide.md#controls">Controls</a>
 </p>
 
-Give a project a goal like **?Make search work without a mouse.?** Stoke looks for bugs, tries a fix in a separate checkout, runs your tests, and asks a second model to review the patch.
+Give a project a goal like **“Make search work without a mouse.”** Stoke looks for bugs, tries a fix in a separate checkout, runs your tests, and asks a second model to review the patch.
 
 ![Example Inbox result for a search bug. Pressing Enter opened the second match. The fix selects the first match and passes tests and review.](docs/inbox.svg)
 
 **Open thread** to steer the agent, **Diff** to inspect the change, or **Apply** to rerun checks and commit locally. You can also [open GitHub pull requests automatically](docs/guide.md#automatic-pull-requests) for new verified fixes. Merging is manual by default. You can [enable automatic merging](docs/guide.md#merge-verified-fixes-automatically) per project.
+
+- **Rolling-wave roadmaps:** Define milestone outcomes in [`roadmaps/`](roadmaps/README.md) so Stoke plans one milestone at a time, runs parallel cards across worker slots, and verifies an integration gate before advancing.
+- **Flexible model routing:** Run Claude-only (Sonnet 5.5 + Opus 5.5), or enable Gemini Helium execution with optional Neon escalation on roadmaps alongside Claude planning and Opus review.
+- **Isolated build caches:** Worker slots reuse dedicated checkouts paired 1-to-1 with their own `CARGO_TARGET_DIR` (`stoke-target-0`, `stoke-target-1`, …).
+- **Visual card previews:** Agents can drop an optional PNG/JPG/WEBP/SVG demo (≤ 2 MB) in `.stoke-preview/` to display directly on Board cards without committing it to Git.
 
 ## Quick start
 
@@ -29,7 +34,7 @@ stoke serve
 1. In T3, choose **View → Use Custom Frontend** and select the folder printed by setup.
 2. Open **Inbox → All projects**, pick a trusted repo, enter a goal, and click **Enable Stoke**.
 
-Leave T3 and Stoke running. Open **Inbox ? Board** to add work or [queue it from a chat](docs/guide.md#board). The investigator keeps looking for new cards every 30 minutes, even while the worker is busy.
+Leave T3 and Stoke running. Open **Inbox → Board** to add work or [queue it from a chat](docs/guide.md#board). The investigator keeps looking for new cards every 30 minutes, even while the worker is busy.
 
 Stoke detects Rust, Go, Python, and JavaScript test suites. [Define custom checks](docs/guide.md#project-checks) for other setups.
 
