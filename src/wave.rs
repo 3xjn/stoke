@@ -828,18 +828,29 @@ fn verify_landings(dir: &Path, base: &str, commits: &[String]) -> Result<()> {
 
 fn integrate(db: &mut Db, base: &str, checks: &str, v: &V) -> Result<()> {
     ensure!(
-        matches!(job(db), Some(Job::Integrate))
-            && !checks.is_empty()
-            && v["base"] == base
-            && v["passed"] == true
-            && v["evidence"].as_str().is_some_and(|s| bounded(s, 30, 2000)),
-        "Milestone integration not established: {}",
-        v["evidence"]
+        matches!(job(db), Some(Job::Integrate)),
+        "Milestone integration is no longer pending"
     );
+    ensure!(!checks.is_empty(), "Missing milestone check output");
+    let reported_base = v["base"].as_str().unwrap_or_default().trim();
+    ensure!(
+        reported_base == base || (reported_base.len() >= 7 && base.starts_with(reported_base)),
+        "Milestone integration checked wrong commit: expected {base}, got {reported_base}"
+    );
+    let evidence = v["evidence"].as_str().unwrap_or_default().trim();
+    ensure!(
+        v["passed"] == true,
+        "Milestone integration rejected: {evidence}"
+    );
+    ensure!(
+        evidence.chars().count() >= 30,
+        "Milestone integration omitted concrete evidence"
+    );
+    let stored_evidence = truncate_problem(evidence, 4000);
     let s = db.wave.as_mut().unwrap();
     s.receipts.push(json!({
         "milestone":s.index,"base":base,"checks":checks,"reviewer":agents::CLAUDE,
-        "evidence":v["evidence"],"cards":s.cards,"existing":s.plan.milestones[s.index].existing,
+        "evidence":stored_evidence,"cards":s.cards,"existing":s.plan.milestones[s.index].existing,
         "calls":s.calls
     }));
     s.index += 1;
@@ -1077,6 +1088,12 @@ pub fn poll(c: &Config, d: &Shared) -> Result<()> {
                     }),
                 "Board changed during planning"
             );
+        } else if matches!(action, Job::Integrate) {
+            ensure!(
+                db.wave.as_ref().is_some_and(|w| w.index + 1 == milestone_num)
+                    && matches!(job(&db), Some(Job::Integrate)),
+                "Board changed during planning"
+            );
         } else {
             ensure!(snapshot(&db) == input, "Board changed during planning");
         }
@@ -1108,8 +1125,7 @@ pub fn poll(c: &Config, d: &Shared) -> Result<()> {
             s.problem = truncate_problem(&msg, 1200);
             if matches!(action, Job::Integrate) {
                 if let Some(base) = base_at_start.as_deref()
-                    && !msg.contains("Target or worker changed during planning")
-                    && !msg.contains("Board changed during planning")
+                    && msg.starts_with("Milestone integration rejected:")
                 {
                     if s.failed_gate_base == base {
                         s.halted_base = base.to_owned();
@@ -1117,7 +1133,9 @@ pub fn poll(c: &Config, d: &Shared) -> Result<()> {
                         s.failed_gate_base = base.to_owned();
                         s.planned = false;
                     }
-                } else {
+                } else if !msg.contains("Target or worker changed during planning")
+                    && !msg.contains("Board changed during planning")
+                {
                     s.planned = false;
                 }
             }
@@ -1683,6 +1701,20 @@ mod tests {
         assert!(!is_halted_at(&db, "sha-1"));
         assert!(db.wave.as_ref().unwrap().failed_gate_base.is_empty());
         assert!(db.wave.as_ref().unwrap().problem.is_empty());
+        // Thorough >2000-char passing Opus evidence must succeed instead of failing length validation.
+        for item in &mut db.items {
+            item.stage = Stage::Applied;
+            item.commit = "landed".into();
+        }
+        let long_ev = format!("PASS: {} End of detailed audit.", "verified check ".repeat(180));
+        assert!(long_ev.chars().count() > 2000);
+        integrate(
+            &mut db,
+            "sha-1234567890",
+            "Passed: cargo test --workspace --locked",
+            &json!({"base": "sha-1234567890", "passed": true, "evidence": long_ev}),
+        )?;
+        assert_eq!(db.wave.as_ref().unwrap().index, 1);
         Ok(())
     }
 }
