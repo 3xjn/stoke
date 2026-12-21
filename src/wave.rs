@@ -253,6 +253,16 @@ pub fn summary(db: &Db) -> Option<V> {
     }
     Some(out)
 }
+fn needs_operator_action(failure: &str) -> bool {
+    let trimmed = failure.trim_start();
+    let body = trimmed
+        .strip_prefix("BLOCKED.")
+        .or_else(|| trimmed.strip_prefix("Blocked:"))
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    body.starts_with("Needed to continue:")
+}
+
 pub(crate) fn repeat(i: &Item) -> bool {
     let manual_scope = i.order["reports"]
         .as_array()
@@ -270,6 +280,7 @@ pub(crate) fn repeat(i: &Item) -> bool {
         && i.report_checkpoint.is_none()
         && i.pending.is_none()
         && !manual_scope
+        && !needs_operator_action(&i.failure)
         && (is_wave || i.order["scopeBlocked"] != true)
         && i.order["quotaRetryAt"].is_null()
         && i.failure != agents::RateLimited.to_string()
@@ -1047,6 +1058,8 @@ pub fn poll(c: &Config, d: &Shared) -> Result<()> {
                     dir.path(),
                     dir.target_dir(),
                     &project::milestone_checks(dir.path(), &touched)?,
+                    &c.env,
+                    &c.path_prepend,
                 )?;
                 set_wave_activity(
                     "review",
@@ -1716,5 +1729,18 @@ mod tests {
         )?;
         assert_eq!(db.wave.as_ref().unwrap().index, 1);
         Ok(())
+    }
+
+    #[test]
+    fn operator_prerequisite_blocks_stop_replan_loops_immediately() {
+        let mut item = Item::new("report-env", "Needs host toolchain", "ev".into());
+        item.stage = Stage::Blocked;
+        item.order["wave"] = json!({"milestone": 0, "scope": ["src/a.rs"]});
+        item.failure = "Needed to continue: configure PS2DEV on host".into();
+        assert!(!repeat(&item));
+        item.failure = "BLOCKED. Needed to continue: provide SCRATCH_VM_PATH".into();
+        assert!(!repeat(&item));
+        item.failure = "cargo test failed: assertion left != right".into();
+        assert!(repeat(&item));
     }
 }

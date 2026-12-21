@@ -160,8 +160,8 @@ fn remote_base(url: &str, branch: &str) -> Result<(TempDir, String)> {
     Ok((dir, head))
 }
 
-fn candidate(root: &Path, base: &str, i: &Item, approval: &Approval) -> Result<String> {
-    let policy = i.policy()?;
+fn candidate(c: &Config, root: &Path, base: &str, i: &Item, approval: &Approval) -> Result<String> {
+    let policy = c.policy_for(i)?;
     ensure!(
         approval.patch == digest(&i.patch) && approval.base == i.base,
         "Local approval changed"
@@ -403,7 +403,7 @@ fn publish(c: &Config, i: &Item) -> Result<Outcome> {
         return Ok(Outcome::Stale);
     }
     let root = remote.path();
-    let tree = candidate(root, &base, i, approval)?;
+    let tree = candidate(c, root, &base, i, approval)?;
     let check = || -> Result<()> {
         enabled(c, repo)?;
         ensure!(
@@ -583,6 +583,8 @@ mod tests {
             helium_execution: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
+            env: Default::default(),
+            path_prepend: vec![],
             available: settings::defaults(),
             state: root.to_owned(),
         })
@@ -730,9 +732,9 @@ mod tests {
         let root = remote.path();
         // A fresh clone of the shallow publication base must also support verification.
         assert_eq!(git::tested_tree(root, &base, &i.patch, &policy)?.0, tested);
-        let tree = candidate(root, &base, &i, &approval)?;
+        let tree = candidate(&c, root, &base, &i, &approval)?;
         i.patch.push('x');
-        assert!(candidate(root, &base, &i, &approval).is_err());
+        assert!(candidate(&c, root, &base, &i, &approval).is_err());
         let branch = "stoke/fix-abc";
         assert_eq!(bot_email(repo)?, "stoke@localhost");
         git(

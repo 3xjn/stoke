@@ -239,22 +239,23 @@ pub fn feature_checks(
                     .split('/')
                     .any(|p| matches!(p, "tests" | "test" | "__tests__"))
             {
-                let src = fs::read_to_string(dir.join(path))?;
-                generic_test |= src.lines().any(|line| {
-                    let line = line.trim_start();
-                    [
-                        "assert ",
-                        "assert(",
-                        "assert.",
-                        "assert_",
-                        "expect(",
-                        "self.assert",
-                        "t.Error",
-                        "t.Fatal",
-                    ]
-                    .iter()
-                    .any(|s| line.starts_with(s))
-                });
+                if let Ok(src) = fs::read_to_string(dir.join(path)) {
+                    generic_test |= src.lines().any(|line| {
+                        let line = line.trim_start();
+                        [
+                            "assert ",
+                            "assert(",
+                            "assert.",
+                            "assert_",
+                            "expect(",
+                            "self.assert",
+                            "t.Error",
+                            "t.Fatal",
+                        ]
+                        .iter()
+                        .any(|s| line.starts_with(s))
+                    });
+                }
             }
         }
     }

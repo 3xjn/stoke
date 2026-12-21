@@ -389,6 +389,96 @@ fn feature_source(path: &str) -> bool {
     project_source(path)
 }
 
+fn wave_artifact(path: &str, policy: &Policy) -> bool {
+    const EXCLUDED: &[&str] = &[
+        "node_modules",
+        "vendor",
+        "third_party",
+        "third-party",
+        "dist",
+        "out",
+        "build",
+        "target",
+        "coverage",
+        "generated",
+        "venv",
+        "__pycache__",
+        "obj",
+        "config",
+        "tools",
+        "secrets",
+        "credentials",
+        "ci",
+        "buildtools",
+        "build_scripts",
+        "workflows",
+        "hooks",
+        "automation",
+    ];
+    const ARTIFACT_EXTS: &[&str] = &[
+        "md", "txt", "json", "csv", "png", "jpg", "jpeg", "webp", "gif", "svg", "elf", "sb3",
+        "rbxl", "rbxlx", "wasm", "bin", "dat",
+    ];
+    if policy.focus != "feature"
+        || !policy
+            .wave_scope
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(path))
+    {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if !lower.split('/').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && !EXCLUDED.contains(&part)
+    }) {
+        return false;
+    }
+    let file = lower.rsplit('/').next().unwrap_or_default();
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if matches!(
+        file,
+        "cargo.toml"
+            | "cargo.lock"
+            | "package.json"
+            | "package-lock.json"
+            | "tsconfig.json"
+            | "jsconfig.json"
+            | "pyproject.toml"
+            | "go.mod"
+            | "go.sum"
+            | "build.rs"
+            | "setup.py"
+    ) || stem
+        .split('.')
+        .any(|s| matches!(s, "secrets" | "credentials" | "env"))
+    {
+        return false;
+    }
+    ARTIFACT_EXTS.contains(&ext)
+}
+
+fn is_wave_evidence_only(paths: &[String], policy: &Policy) -> bool {
+    const EVIDENCE_EXTS: &[&str] = &["md", "txt", "png", "jpg", "jpeg", "webp", "gif", "svg"];
+    policy.focus == "feature"
+        && !policy.wave_scope.is_empty()
+        && !paths.is_empty()
+        && paths.iter().all(|path| {
+            wave_artifact(path, policy)
+                && path
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|ext| EVIDENCE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+        })
+}
+
 pub(crate) fn allowed(path: &str, policy: &Policy) -> bool {
     if let Some(target) = &policy.benchmark_repair {
         return policy.focus == "feature" && path == target && is_generator(path);
@@ -409,7 +499,7 @@ pub(crate) fn allowed(path: &str, policy: &Policy) -> bool {
         return policy.focus == "feature" && is_generator(path) && project_source(path);
     }
     if policy.focus == "feature" {
-        return feature_source(path);
+        return feature_source(path) || wave_artifact(path, policy);
     }
     if policy.focus == "project" {
         return project_source(path);
@@ -593,6 +683,7 @@ pub fn candidate_diff(
         dir,
         &[
             "diff",
+            "--binary",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
@@ -605,6 +696,27 @@ pub fn candidate_diff(
         ],
     )?;
     Ok((patch, paths, excluded))
+}
+
+pub(crate) fn apply_project_env(
+    cmd: &mut Command,
+    env: &std::collections::BTreeMap<String, String>,
+    path_prepend: &[String],
+) {
+    for (k, v) in env {
+        if !k.trim().is_empty() && !k.eq_ignore_ascii_case("PATH") {
+            cmd.env(k, v);
+        }
+    }
+    if !path_prepend.is_empty() {
+        let mut entries: Vec<PathBuf> = path_prepend.iter().map(PathBuf::from).collect();
+        if let Some(existing) = std::env::var_os("PATH") {
+            entries.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(entries) {
+            cmd.env("PATH", joined);
+        }
+    }
 }
 
 fn cargo_env(cmd: &mut Command, target_dir: &Path) {
@@ -624,6 +736,7 @@ pub(crate) fn test(dir: &Path, target_dir: &Path, policy: &Policy) -> Result<()>
             .flat_map(|name| ["-p", name.as_str()]),
     );
     cargo_env(&mut cmd, target_dir);
+    apply_project_env(&mut cmd, &policy.env, &policy.path_prepend);
     run_check(cmd, &format!("{} tests", policy.packages.join(", ")))
 }
 
@@ -685,6 +798,8 @@ pub(crate) fn project_checks(
     dir: &Path,
     target_dir: &Path,
     checks: &[Vec<String>],
+    env: &std::collections::BTreeMap<String, String>,
+    path_prepend: &[String],
 ) -> Result<String> {
     ensure!(!checks.is_empty(), "No project checks configured");
     let mut passed = Vec::new();
@@ -715,6 +830,7 @@ pub(crate) fn project_checks(
         let mut cmd = command(program.as_str(), dir);
         cmd.args(args).env("CI", "true");
         cargo_env(&mut cmd, target_dir);
+        apply_project_env(&mut cmd, env, path_prepend);
         run_check(cmd, &label)?;
         passed.push(label);
     }
@@ -793,6 +909,7 @@ pub(crate) fn tested_tree(
             let mut cmd = command("cargo", dir);
             cmd.args(["test", "--locked", "-p", package, "--test", target_test]);
             cargo_env(&mut cmd, target);
+            apply_project_env(&mut cmd, &policy.env, &policy.path_prepend);
             checked_output(
                 cmd,
                 path,
@@ -802,44 +919,55 @@ pub(crate) fn tested_tree(
         }
         proof
     } else if policy.focus == "feature" {
-        let generators = paths.iter().any(|p| is_generator(p));
-        if generators {
-            ensure!(
-                paths.iter().all(|p| p
-                    .strip_prefix("crates/kiln-luau/tests/")
-                    .is_some_and(|s| !s.contains('/') && s.ends_with(".rs"))),
-                "Benchmark generators must be submitted separately from product changes"
-            );
+        if is_wave_evidence_only(&paths, policy) {
+            format!("Verified wave evidence files: {}", paths.join(", "))
+        } else {
+            let generators = paths.iter().any(|p| is_generator(p));
+            if generators {
+                ensure!(
+                    paths.iter().all(|p| p
+                        .strip_prefix("crates/kiln-luau/tests/")
+                        .is_some_and(|s| !s.contains('/') && s.ends_with(".rs"))),
+                    "Benchmark generators must be submitted separately from product changes"
+                );
+            }
+            let plan =
+                crate::project::feature_checks(dir, &paths, checks.unwrap(), packages.as_deref())?;
+            let mut evidence = Vec::new();
+            if let Some(path) = &policy.benchmark_repair {
+                let baseline = checkout(repo, head)?;
+                evidence.push(crate::validation::check_benchmark_repair(
+                    baseline.path(),
+                    dir,
+                    path,
+                )?);
+            }
+            if !plan.suites.is_empty() {
+                evidence.push(project_checks(
+                    dir,
+                    target,
+                    &plan.suites,
+                    &policy.env,
+                    &policy.path_prepend,
+                )?);
+            }
+            for (argv, pattern) in plan.tests {
+                let mut cmd = command(&argv[0], dir);
+                cmd.args(&argv[1..]).env("CI", "true");
+                cargo_env(&mut cmd, target);
+                apply_project_env(&mut cmd, &policy.env, &policy.path_prepend);
+                let label = argv.join(" ");
+                checked_output(cmd, &label, Some(pattern))?;
+                evidence.push(format!("Passed: {label}"));
+            }
+            if generators && policy.benchmark_repair.is_none() {
+                crate::validation::check_added_benchmarks(dir, &paths)?;
+                evidence.push("Validated independent benchmark inputs".into());
+            }
+            evidence.join(". ")
         }
-        let plan =
-            crate::project::feature_checks(dir, &paths, checks.unwrap(), packages.as_deref())?;
-        let mut evidence = Vec::new();
-        if let Some(path) = &policy.benchmark_repair {
-            let baseline = checkout(repo, head)?;
-            evidence.push(crate::validation::check_benchmark_repair(
-                baseline.path(),
-                dir,
-                path,
-            )?);
-        }
-        if !plan.suites.is_empty() {
-            evidence.push(project_checks(dir, target, &plan.suites)?);
-        }
-        for (argv, pattern) in plan.tests {
-            let mut cmd = command(&argv[0], dir);
-            cmd.args(&argv[1..]).env("CI", "true");
-            cargo_env(&mut cmd, target);
-            let label = argv.join(" ");
-            checked_output(cmd, &label, Some(pattern))?;
-            evidence.push(format!("Passed: {label}"));
-        }
-        if generators && policy.benchmark_repair.is_none() {
-            crate::validation::check_added_benchmarks(dir, &paths)?;
-            evidence.push("Validated independent benchmark inputs".into());
-        }
-        evidence.join(". ")
     } else if let Some(checks) = checks {
-        project_checks(dir, target, &checks)?
+        project_checks(dir, target, &checks, &policy.env, &policy.path_prepend)?
     } else {
         test(dir, target, policy)?;
         if policy.focus == "validation" {
@@ -1124,6 +1252,8 @@ mod tests {
             benchmark_repair: None,
             game_benchmark: None,
             wave_scope: vec![],
+            env: Default::default(),
+            path_prepend: vec![],
             packages: vec!["kiln-ir".into()],
         }
     }
@@ -1383,6 +1513,8 @@ mod tests {
             benchmark_repair: None,
             game_benchmark: None,
             wave_scope: vec![],
+            env: Default::default(),
+            path_prepend: vec![],
             packages: vec!["kiln-opt".into()],
         };
         let (patch, paths) = diff(dir, &base, &policy)?;
@@ -1813,6 +1945,68 @@ mod tests {
         assert_eq!(t1.file_name().and_then(|n| n.to_str()), Some("stoke-worker-target-1"));
         let non_rust = tempfile::tempdir()?;
         assert!(worker_target_dir(non_rust.path(), 0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn wave_scope_permits_evidence_docs_binary_artifacts_and_project_env() -> Result<()> {
+        let target = fixture()?;
+        let repo = target.path();
+        let base = head(repo, "main")?;
+        let mut policy = Policy::new("feature")?;
+        // Outside wave_scope, docs and binary artifacts remain rejected.
+        assert!(!allowed("docs/evidence.md", &policy));
+        assert!(!allowed("docs/assets/shot.png", &policy));
+        assert!(!allowed("homebrew/game.elf", &policy));
+        assert!(!allowed("fixtures/demo.sb3", &policy));
+
+        policy.wave_scope = vec![
+            "docs/evidence.md".into(),
+            "docs/assets/shot.png".into(),
+            "homebrew/game.elf".into(),
+            "fixtures/demo.sb3".into(),
+            "Cargo.toml".into(),
+            "docs/secrets.txt".into(),
+        ];
+        assert!(allowed("docs/evidence.md", &policy));
+        assert!(allowed("docs/assets/shot.png", &policy));
+        assert!(allowed("homebrew/game.elf", &policy));
+        assert!(allowed("fixtures/demo.sb3", &policy));
+        // Manifests and secrets remain blocked even if listed in wave_scope.
+        assert!(!allowed("Cargo.toml", &policy));
+        assert!(!allowed("docs/secrets.txt", &policy));
+
+        // End-to-end binary diff + tested_tree on a pure evidence + screenshot wave card.
+        let work = checkout(repo, &base)?;
+        fs::create_dir_all(work.path().join("docs/assets"))?;
+        fs::write(work.path().join("docs/evidence.md"), "# Studio Run\nPASS\n")?;
+        fs::write(
+            work.path().join("docs/assets/shot.png"),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+        )?;
+        let (patch, paths) = diff(work.path(), &base, &policy)?;
+        assert_eq!(paths, ["docs/assets/shot.png", "docs/evidence.md"]);
+        assert!(patch.contains("GIT binary patch"));
+        let (_tree, verified_paths, summary) = tested_tree(repo, &base, &patch, &policy)?;
+        assert_eq!(verified_paths, paths);
+        assert!(summary.contains("Verified wave evidence files"));
+
+        // Verify project env injection reaches project_checks.
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("STOKE_CUSTOM_TOOL_VAR".into(), "hello-world".into());
+        let check_dir = tempfile::tempdir()?;
+        let out = project_checks(
+            check_dir.path(),
+            check_dir.path(),
+            &[vec![
+                "python".into(),
+                "-c".into(),
+                "import os, sys; sys.exit(0 if os.environ.get('STOKE_CUSTOM_TOOL_VAR') == 'hello-world' else 1)".into(),
+            ]],
+            &env,
+            &[],
+        )?;
+        assert!(out.contains("Passed:"));
         Ok(())
     }
 }

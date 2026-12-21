@@ -370,6 +370,32 @@ pub fn execute(
         } else {
             message
         };
+        let message = if !c.env.is_empty() || !c.path_prepend.is_empty() {
+            let mut ps_parts = Vec::new();
+            let mut lines = Vec::new();
+            for (k, v) in &c.env {
+                if !k.trim().is_empty() && !k.eq_ignore_ascii_case("PATH") {
+                    lines.push(format!("- `{k}={v}`"));
+                    ps_parts.push(format!("$env:{k}='{}'", v.replace('\'', "''")));
+                }
+            }
+            if !c.path_prepend.is_empty() {
+                let sep = if cfg!(windows) { ";" } else { ":" };
+                let joined = c.path_prepend.join(sep);
+                lines.push(format!("- `PATH` prepend: `{joined}`"));
+                ps_parts.push(format!(
+                    "$env:PATH='{}{sep}'+$env:PATH",
+                    joined.replace('\'', "''")
+                ));
+            }
+            format!(
+                "{message}\n\nProject environment (configured on this host and also injected automatically by Stoke's independent verification runner):\n{}\nSet these in shell commands that need them (PowerShell: `{}`).",
+                lines.join("\n"),
+                ps_parts.join("; ")
+            )
+        } else {
+            message
+        };
         let turn = match launch(c, item, base, &title, message, schema, worker_slot) {
             Err(e) if e.is::<agents::RateLimited>() && item.reconciling.is_none() => {
                 item.order["preQuotaFeedback"] = json!(item.failure);

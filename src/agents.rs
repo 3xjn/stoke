@@ -811,7 +811,8 @@ pub fn assignment(
                 "verification":{"type":"string","minLength":1,"maxLength":140}
             }}
     }});
-    let mut data = json!({"project_goal":project_goal,"card":{"title":title,"evidence":evidence},"original_patch":original_patch,"failure":failure});
+    let redacted_original = redact_binary_hunks(original_patch);
+    let mut data = json!({"project_goal":project_goal,"card":{"title":title,"evidence":evidence},"original_patch":redacted_original,"failure":failure});
     let gap_rule = if policy.focus == "performance" {
         schema["properties"]["scope"]["enum"]
             .as_array_mut()
@@ -841,7 +842,7 @@ Only replace provably stale assertions on optimized IR or emitted code, in place
             )
         } else if !policy.wave_scope.is_empty() {
             format!(
-                "This is a planned rolling-wave roadmap card. Deliver the exact requested capability, codegen/runtime optimization, refactor or fix within wave.scope and prove every acceptance criterion with meaningful tests (do not block merely because a planned wave card improves performance or code generation).\n{FEATURE_PATHS}"
+                "This is a planned rolling-wave roadmap card. Deliver the exact requested capability, codegen/runtime optimization, refactor, evidence record, or fix within wave.scope and prove every acceptance criterion with meaningful tests (do not block merely because a planned wave card improves performance or code generation).\nFiles explicitly listed in wave.scope (including Markdown docs, screenshots/media, binary fixtures such as .elf/.sb3, or existing tests explicitly listed in wave.scope) ARE permitted and expected for this card; a new unit test file is only required when wave.scope includes source or test files.\n{FEATURE_PATHS}"
             )
         } else {
             format!("{FEATURE_SCOPE}\n{FEATURE_PATHS}\n{KILN_BENCH}")
@@ -978,6 +979,42 @@ fn review_with(
     }
 }
 
+fn redact_binary_hunks(patch: &str) -> String {
+    let mut out = String::with_capacity(patch.len().min(65_536));
+    let mut in_binary = false;
+    let mut omitted_lines = 0usize;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            if in_binary {
+                out.push_str(&format!(
+                    "[binary payload omitted: {omitted_lines} base85 lines]\n"
+                ));
+                in_binary = false;
+                omitted_lines = 0;
+            }
+            out.push_str(line);
+        } else if line.starts_with("GIT binary patch") {
+            in_binary = true;
+            omitted_lines = 0;
+            out.push_str(line);
+        } else if in_binary {
+            if line.starts_with("literal ") || line.starts_with("delta ") {
+                out.push_str(line);
+            } else {
+                omitted_lines += 1;
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    if in_binary {
+        out.push_str(&format!(
+            "[binary payload omitted: {omitted_lines} base85 lines]\n"
+        ));
+    }
+    out
+}
+
 fn review_baseline(
     dir: &Path,
     patch: &str,
@@ -1017,8 +1054,8 @@ fn review_baseline(
             && path.symlink_metadata()?.is_file()
             && path.canonicalize()?.starts_with(&root)
             && path.metadata()?.len() <= remaining.min(100_000)
+            && let Ok(source) = fs::read_to_string(path)
         {
-            let source = fs::read_to_string(path)?;
             remaining = remaining.saturating_sub(source.len() as u64);
             baseline.insert(name.into(), source.into());
         }
@@ -1052,7 +1089,7 @@ pub fn review(
     } else if policy.focus == "lean" {
         "Require meaningful machine-checked theorems for the requested semantics. Reject vacuous claims, weakened assumptions, proof bypasses and mismatches with the requested IR. Distinguish what was proven from sampled Rust correspondence. Require explicit coverage limits and independent evidence for any implementation claim."
     } else if policy.focus == "feature" && !policy.wave_scope.is_empty() {
-        "Return OUT_OF_SCOPE for a replaced workload, changed verification gate or out-of-scope edit. For planned rolling-wave roadmap cards, accept planned codegen/runtime optimizations, refactors and bug fixes that directly deliver the card's acceptance criteria with meaningful tests rather than rejecting them as speedups. If rolling_wave.scope explicitly includes a modified existing test file, accept edits to that test only when updating assertions that previously required the newly implemented feature to be unsupported or unimplemented, and reject any weakened regression coverage. For benchmark work verify comparable workloads and independent expected results. Verify each acceptance criterion independently from the patch, tests and observed results. Reject if any criterion is unmet, the plan omits requested behavior or the evidence relies solely on worker claims."
+        "Return OUT_OF_SCOPE for a replaced workload, changed verification gate or out-of-scope edit. For planned rolling-wave roadmap cards, accept planned codegen/runtime optimizations, refactors, bug fixes, and wave-scoped documentation, screenshots/media, or compiled/binary fixtures explicitly listed in rolling_wave.scope when they directly satisfy the card's acceptance criteria. If rolling_wave.scope explicitly includes a modified existing test file, accept edits to that test only when updating assertions that previously required the newly implemented feature to be unsupported or unimplemented, and reject any weakened regression coverage. For benchmark work verify comparable workloads and independent expected results. Verify each acceptance criterion independently from the patch, tests and observed results. Reject if any criterion is unmet, the plan omits requested behavior or the evidence relies solely on worker claims."
     } else if policy.focus == "feature" {
         "Return OUT_OF_SCOPE for a speedup, defect fix, replaced workload or changed verification gate. Require actual new functionality and new tests with meaningful assertions. If rolling_wave.scope explicitly includes a modified existing test file, accept edits to that test only when updating assertions that previously required the newly implemented feature to be unsupported or unimplemented, and reject any weakened regression coverage. For benchmark work verify comparable workloads and independent expected results. Verify each acceptance criterion independently from the patch, tests and observed results. Reject if any criterion is unmet, the plan omits requested behavior or the evidence relies solely on worker claims."
     } else if policy.focus == "project" {
@@ -1082,7 +1119,8 @@ For APPROVE, verified must contain exactly {count} distinct one-line test observ
             "Reviewer needs the full original benchmark"
         );
     }
-    let prompt = json!({"card":card,"context":context,"patch":patch,"before_patch":baseline,
+    let review_patch = redact_binary_hunks(patch);
+    let prompt = json!({"card":card,"context":context,"patch":review_patch,"before_patch":baseline,
         "verification_method":policy.focus,"tested_packages":policy.packages,
         "independent_test":measurement})
     .to_string();
@@ -1513,5 +1551,28 @@ mod tests {
             assert_eq!(error.is::<ScopeBlock>(), decision == "OUT_OF_SCOPE");
             assert!(error.to_string().contains("overflow"));
         }
+    }
+
+    #[test]
+    fn redact_binary_hunks_preserves_text_and_metadata() {
+        let patch = concat!(
+            "diff --git a/docs/shot.png b/docs/shot.png\n",
+            "new file mode 100644\n",
+            "GIT binary patch\n",
+            "literal 12345\n",
+            "zcmV;M00001\n",
+            "zcmV;M00002\n",
+            "\n",
+            "diff --git a/docs/evidence.md b/docs/evidence.md\n",
+            "new file mode 100644\n",
+            "@@ -0,0 +1 @@\n",
+            "+PASS\n",
+        );
+        let redacted = redact_binary_hunks(patch);
+        assert!(redacted.contains("diff --git a/docs/shot.png b/docs/shot.png"));
+        assert!(redacted.contains("literal 12345"));
+        assert!(redacted.contains("[binary payload omitted: 3 base85 lines]"));
+        assert!(!redacted.contains("zcmV;M00001"));
+        assert!(redacted.contains("+PASS\n"));
     }
 }

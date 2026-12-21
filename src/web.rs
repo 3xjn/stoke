@@ -435,7 +435,7 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
                         &c.repo,
                         &item.files,
                         &item.patch,
-                        &item.policy()?,
+                        &c.policy_for(item)?,
                         item.resolution.as_ref()
                     )?,
                 "target changed"
@@ -1095,6 +1095,8 @@ mod tests {
             helium_execution: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
+            env: Default::default(),
+            path_prepend: vec![],
             available: settings::defaults(),
         };
         let mut db = c.read()?;
@@ -1134,6 +1136,8 @@ mod tests {
             helium_execution: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
+            env: Default::default(),
+            path_prepend: vec![],
             available: settings::defaults(),
         };
         let mut db = c.read()?;

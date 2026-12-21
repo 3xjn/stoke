@@ -450,7 +450,7 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
             item.feedback(),
         )?;
     }
-    let mut policy = item.policy()?;
+    let mut policy = c.policy_for(item)?;
     if policy.focus == "performance" {
         policy.game_benchmark = c.game_benchmark.clone();
         if let Some(driver) = &policy.game_benchmark
@@ -1454,6 +1454,8 @@ mod tests {
             auto_pr: None,
             auto_merge: false,
             t3_bridge: PathBuf::new(),
+            env: Default::default(),
+            path_prepend: vec![],
             available: settings::defaults(),
         };
         c.validate()?;
@@ -1518,6 +1520,8 @@ mod tests {
             auto_pr: None,
             auto_merge: false,
             t3_bridge: PathBuf::new(),
+            env: Default::default(),
+            path_prepend: vec![],
             available: vec!["project".into(), "feature".into()],
         };
         let now = Utc::now();

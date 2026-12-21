@@ -383,7 +383,7 @@ pub(crate) fn confirm_existing(c: &Config, d: &Shared, item: &mut Item, base: &s
     );
     engine::progress(c, d, item.id(), item.title(), "testing", "")?;
     let baseline = git::checkout_slot(&c.repo, base)?;
-    git::test(baseline.path(), baseline.target_dir(), &item.policy()?)?;
+    git::test(baseline.path(), baseline.target_dir(), &c.policy_for(item)?)?;
     engine::progress(c, d, item.id(), item.title(), "review", agents::CLAUDE)?;
     let summary = item.order["reports"]
         .as_array()

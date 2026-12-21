@@ -117,6 +117,8 @@ pub struct Policy {
     pub benchmark_repair: Option<String>,
     pub game_benchmark: Option<PathBuf>,
     pub wave_scope: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub path_prepend: Vec<String>,
 }
 impl Policy {
     pub fn new(focus: &str) -> Result<Self> {
@@ -131,8 +133,19 @@ impl Policy {
             benchmark_repair: None,
             game_benchmark: None,
             wave_scope: vec![],
+            env: std::collections::BTreeMap::new(),
+            path_prepend: vec![],
             packages: packages.into_iter().map(String::from).collect(),
         })
+    }
+    pub fn with_env(
+        mut self,
+        env: &std::collections::BTreeMap<String, String>,
+        path_prepend: &[String],
+    ) -> Self {
+        self.env = env.clone();
+        self.path_prepend = path_prepend.to_vec();
+        self
     }
     pub fn goal(&self) -> &'static str {
         match self.focus.as_str() {
@@ -205,6 +218,8 @@ mod tests {
             helium_execution: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
+            env: Default::default(),
+            path_prepend: vec![],
             available: vec![
                 "validation".into(),
                 "differential".into(),

@@ -121,6 +121,10 @@ struct Config {
     t3_bridge: PathBuf,
     #[serde(default = "settings::defaults")]
     available: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    env: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    path_prepend: Vec<String>,
     state: PathBuf,
 }
 fn default_workers() -> usize {
@@ -534,6 +538,9 @@ fn main() -> Result<()> {
 }
 
 impl Config {
+    fn policy_for(&self, item: &Item) -> Result<Policy> {
+        Ok(item.policy()?.with_env(&self.env, &self.path_prepend))
+    }
     fn validate(&self) -> Result<()> {
         let cfg = self;
         ensure!(cfg.workers > 0, "workers must be a positive count");
@@ -544,6 +551,18 @@ impl Config {
                 && (5..=10080).contains(&cfg.minutes),
             "invalid configuration"
         );
+        for (k, v) in &cfg.env {
+            ensure!(
+                !k.trim().is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
+                "invalid project env entry: {k}"
+            );
+        }
+        for entry in &cfg.path_prepend {
+            ensure!(
+                !entry.trim().is_empty() && !entry.contains('\0'),
+                "invalid path_prepend entry"
+            );
+        }
         if cfg.auto_merge {
             publish::destination(cfg)?;
         }

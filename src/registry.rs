@@ -150,6 +150,8 @@ impl Hub {
             helium_execution: false,
             gemini_discovery: self.gemini,
             t3_bridge: self.bridge.clone(),
+            env: Default::default(),
+            path_prepend: vec![],
         };
         fs::create_dir_all(&cfg.state)?;
         let work = Work::load(&cfg)?;
