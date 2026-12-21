@@ -355,7 +355,9 @@ impl Item {
         self.order.as_object_mut().unwrap().remove("needsBenchmark");
         self.failure.clear();
         self.project_goal = None;
-        self.acceptance.clear();
+        if !self.order["wave"].is_object() {
+            self.acceptance.clear();
+        }
         self.order["started"] = false.into();
         if self.benchmark_repair.is_some() || self.order["report"]["benchmarkOnly"] == true {
             self.focus = "feature".into();

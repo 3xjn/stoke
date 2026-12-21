@@ -1115,6 +1115,20 @@ mod tests {
         let db = c.read()?;
         assert_eq!(db.items[0].stage, Stage::Queued);
         assert_eq!(db.items[0].attempts, 0);
+
+        // Retrying a scope-blocked wave card must preserve its planned acceptance criteria.
+        let mut wave_card = Item::new("wave-1", "Playtest", "ev".into());
+        wave_card.stage = Stage::Blocked;
+        wave_card.order["scopeBlocked"] = true.into();
+        wave_card.order["wave"] = json!({"milestone": 3, "scope": ["docs/evidence.md"]});
+        wave_card.acceptance = vec!["Record real Studio run.".into()];
+        let wave_retry = token("secret", &wave_card, "retry-recovery");
+        shared.lock().unwrap().items.push(wave_card);
+        action(&c, &shared, "secret", "wave-1", "retry-recovery", &wave_retry)?;
+        let db = c.read()?;
+        let retried = db.items.iter().find(|x| x.id() == "wave-1").unwrap();
+        assert_eq!(retried.stage, Stage::Queued);
+        assert_eq!(retried.acceptance, vec!["Record real Studio run."]);
         Ok(())
     }
 
