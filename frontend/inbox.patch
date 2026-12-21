@@ -474,7 +474,7 @@ diff --git a/apps/web/src/projectExtensions/stoke/Board.tsx b/apps/web/src/proje
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/Board.tsx
-@@ -0,0 +1,1043 @@
+@@ -0,0 +1,1098 @@
 +import { T, useGT, useMessages } from "gt-react";
 +import {
 +  ArrowUpIcon,
@@ -697,64 +697,13 @@ new file mode 100644
 +  const elapsed = formatElapsed(live.startedAt, nowMs);
 +  const steps = [gt`Code`, gt`Test`, gt`Review`, gt`Merge`] as const;
 +
-+  if (variant === "card") {
-+    return (
-+      <div className="space-y-1.5 pt-0.5">
-+        <div
-+          aria-hidden
-+          className="grid grid-cols-4 gap-1"
-+        >
-+          {steps.map((label, idx) => (
-+            <span
-+              key={label}
-+              className={cn(
-+                "h-1 rounded-full transition-colors",
-+                idx < step
-+                  ? "bg-success/80"
-+                  : idx === step
-+                    ? "bg-info motion-safe:animate-pulse"
-+                    : "bg-muted",
-+              )}
-+            />
-+          ))}
-+        </div>
-+        <div className="flex items-center justify-between gap-2 text-2xs leading-4">
-+          <span className="flex min-w-0 items-center gap-1.5 truncate">
-+            <span
-+              aria-hidden
-+              className="size-1.5 shrink-0 rounded-full bg-info motion-safe:animate-pulse"
-+            />
-+            {actor && (
-+              <>
-+                <span className="font-medium text-foreground">
-+                  <ActorName actor={actor} />
-+                </span>
-+                <span aria-hidden className="text-muted-foreground/60">
-+                  ·
-+                </span>
-+              </>
-+            )}
-+            <span className="truncate text-muted-foreground">
-+              <LiveStageVerb stage={live.stage} />
-+            </span>
-+          </span>
-+          {elapsed && (
-+            <span className="shrink-0 font-mono text-2xs text-muted-foreground tabular-nums">
-+              {elapsed}
-+            </span>
-+          )}
-+        </div>
-+      </div>
-+    );
-+  }
-+
-+  return (
-+    <div className="space-y-2 rounded-lg border bg-muted/20 p-3">
-+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-+        <span className="flex items-center gap-1.5">
++  const content = (
++    <>
++      <div className="flex flex-wrap items-center justify-between gap-2 text-xs leading-4">
++        <span className="flex min-w-0 items-center gap-1.5 truncate">
 +          <span
 +            aria-hidden
-+            className="size-2 shrink-0 rounded-full bg-info motion-safe:animate-pulse"
++            className="size-1.5 shrink-0 rounded-full bg-info motion-safe:animate-pulse"
 +          />
 +          {actor && (
 +            <>
@@ -766,12 +715,12 @@ new file mode 100644
 +              </span>
 +            </>
 +          )}
-+          <span className="text-foreground">
++          <span className="truncate text-muted-foreground">
 +            <LiveStageVerb stage={live.stage} />
 +          </span>
 +        </span>
-+        <span className="flex items-center gap-2 text-muted-foreground tabular-nums">
-+          <span>{gt`Step ${step + 1} of 4`}</span>
++        <span className="flex shrink-0 items-center gap-2 text-2xs text-muted-foreground tabular-nums">
++          <span>{`${step + 1}/4`}</span>
 +          {elapsed && <span className="font-mono">{elapsed}</span>}
 +        </span>
 +      </div>
@@ -803,8 +752,13 @@ new file mode 100644
 +          </div>
 +        ))}
 +      </div>
-+    </div>
++    </>
 +  );
++
++  if (variant === "card") {
++    return <div className="space-y-2 pt-1">{content}</div>;
++  }
++  return <div className="space-y-2 rounded-lg border bg-muted/20 p-3">{content}</div>;
 +}
 +
 +function isVideoAttachment(attachment: CardAttachment) {
@@ -1280,6 +1234,8 @@ new file mode 100644
 +  );
 +}
 +
++const INITIAL_DONE_LIMIT = 12;
++
 +export function Board({
 +  issues,
 +  sources,
@@ -1293,22 +1249,124 @@ new file mode 100644
 +  const gt = useGT();
 +  const [create, setCreate] = useState<Source>();
 +  const [selected, setSelected] = useState<string>();
++  const [showAllDone, setShowAllDone] = useState(false);
 +  const hasLiveTimers = issues.some((card) => Boolean(card.live?.startedAt));
 +  const nowMs = useNowSecond(hasLiveTimers);
 +  const key = (card: InboxIssue) => `${card.feed.port}:${card.id}`;
 +  const current = issues.find((card) => key(card) === selected);
-+  const lanes = [
-+    { stage: "backlog", label: gt`Backlog`, dot: "bg-muted-foreground/60" },
-+    { stage: "working", label: gt`In progress`, dot: "bg-info" },
-+    { stage: "review", label: gt`Review`, dot: "bg-warning" },
-+    { stage: "done", label: gt`Done`, dot: "bg-success" },
-+  ] as const;
++  const showProjectOnQueue = sources.length > 1;
++
++  const attentionCards = issues.filter((card) => stageFor(card) === "review");
++  const workingCards = issues.filter((card) => stageFor(card) === "working");
++  const backlogCards = issues
++    .filter((card) => stageFor(card) === "backlog")
++    .sort(
++      (a, b) =>
++        (a.queuePosition ?? Infinity) - (b.queuePosition ?? Infinity) ||
++        rank(a) - rank(b) ||
++        Date.parse(a.at) - Date.parse(b.at),
++    );
++  const doneCards = issues.filter((card) => stageFor(card) === "done");
++  const visibleDoneCards =
++    showAllDone || filtered ? doneCards : doneCards.slice(0, INITIAL_DONE_LIMIT);
++
 +  function close() {
 +    setCreate(undefined);
 +    setSelected(undefined);
 +  }
++
++  function renderCard(card: InboxIssue, stage: Exclude<Stage, "backlog">) {
++    const model = cardModel(card);
++    const live = stage === "working" ? (card.live ?? null) : null;
++    const attachments = issueAttachments(card);
++    const blurb =
++      !live && attachments.length === 0 ? (card.brief?.fix ?? card.measurement) : undefined;
++    const statusNode = live ? null : !card.manualCard ? <Status issue={card} /> : null;
++    const threadId = card.threadId;
++    const isWatching = Boolean(threadId && activeThreadId === threadId);
++    const hasFooter = Boolean(statusNode) || Boolean(threadId && onOpenThread);
++    return (
++      <div
++        key={key(card)}
++        className={cn(
++          "group/card flex min-w-0 flex-col rounded-xl border bg-background transition-colors hover:border-foreground/30",
++          isWatching && "border-info/70 ring-1 ring-inset ring-info/40",
++        )}
++      >
++        <button
++          type="button"
++          aria-haspopup="dialog"
++          onClick={() => setSelected(key(card))}
++          className={cn(
++            "block w-full min-w-0 cursor-pointer space-y-2 rounded-xl text-start focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++            hasFooter ? "px-3.5 pt-3.5 pb-2" : "p-3.5",
++          )}
++        >
++          <div className="flex items-center justify-between gap-2">
++            <ProjectLabel source={card} />
++            {!live && model && (
++              <span
++                className={cn(
++                  "shrink-0 rounded-sm px-1.5 py-0.5 text-3xs leading-none font-medium",
++                  model === "neon"
++                    ? "bg-info/15 text-info-foreground"
++                    : "bg-muted text-muted-foreground",
++                )}
++              >
++                <ActorName actor={model} />
++              </span>
++            )}
++          </div>
++          <span className="block text-sm leading-5 font-medium wrap-anywhere">
++            {cardTitle(card)}
++          </span>
++          {live && <LiveStepTracker live={live} nowMs={nowMs} variant="card" />}
++          {attachments.length > 0 && (
++            <CardAttachments
++              port={card.feed.port}
++              attachments={attachments}
++              fallbackAlt={cardTitle(card)}
++              variant="thumb"
++            />
++          )}
++          {blurb && (
++            <span className="line-clamp-2 block text-xs leading-4 text-muted-foreground wrap-anywhere">
++              {blurb}
++            </span>
++          )}
++        </button>
++        {hasFooter && (
++          <div className="mt-auto flex flex-wrap items-center gap-1.5 px-3.5 pb-3">
++            {statusNode}
++            {threadId && onOpenThread && (
++              <Button
++                size="xs"
++                variant={isWatching ? "secondary" : "ghost"}
++                aria-pressed={isWatching}
++                className="ms-auto"
++                onClick={() => onOpenThread(threadId)}
++              >
++                {stage === "working" && !isWatching && (
++                  <span aria-hidden className="size-1.5 rounded-full bg-success" />
++                )}
++                <MessagesSquareIcon aria-hidden />
++                {isWatching ? (
++                  <T>Watching</T>
++                ) : stage === "working" ? (
++                  <T>Live</T>
++                ) : (
++                  <T>Thread</T>
++                )}
++              </Button>
++            )}
++          </div>
++        )}
++      </div>
++    );
++  }
++
 +  return (
-+    <section className="@container space-y-4">
++    <section className="@container space-y-6">
 +      {sources.map((source) => (
 +        <RoadmapProgress key={source.feed.port} source={source} showProject={sources.length > 1} />
 +      ))}
@@ -1343,143 +1401,140 @@ new file mode 100644
 +          </Button>
 +        )}
 +      </div>
-+      <div className="grid grid-cols-1 items-start gap-3 @lg:grid-cols-2 @min-[56rem]:grid-cols-4">
-+        {lanes.map(({ stage, label, dot }) => {
-+          const cards = issues.filter((card) => stageFor(card) === stage);
-+          if (stage === "backlog")
-+            cards.sort(
-+              (a, b) =>
-+                (a.queuePosition ?? Infinity) - (b.queuePosition ?? Infinity) ||
-+                rank(a) - rank(b) ||
-+                Date.parse(a.at) - Date.parse(b.at),
-+            );
-+          return (
-+            <section key={stage} className="min-w-0 space-y-2 rounded-xl bg-muted/30 p-2">
-+              <h2 className="flex items-center gap-2 px-1.5 py-1 text-sm font-medium">
-+                <span aria-hidden className={cn("size-2 rounded-full", dot)} />
-+                {label}
-+                <span className="text-xs text-muted-foreground tabular-nums">{cards.length}</span>
++
++      {filtered && issues.length === 0 ? (
++        <p className="rounded-xl border border-dashed px-4 py-8 text-center text-xs text-muted-foreground">
++          <T>No matching cards</T>
++        </p>
++      ) : (
++        <div className="space-y-6">
++          {attentionCards.length > 0 && (
++            <section className="space-y-2.5">
++              <h2 className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
++                <span aria-hidden className="size-2 rounded-full bg-warning" />
++                <T>Needs attention</T>
++                <span className="tabular-nums">{attentionCards.length}</span>
 +              </h2>
-+              {cards.map((card) => {
-+                const model = cardModel(card);
-+                const live = stage === "working" ? (card.live ?? null) : null;
-+                const attachments = issueAttachments(card);
-+                const blurb =
-+                  !live && attachments.length === 0
-+                    ? (card.brief?.fix ?? card.measurement)
-+                    : undefined;
-+                const statusNode = live ? null : card.waitingFor?.length ? (
-+                  <Status issue={card} />
-+                ) : card.backlog ? (
-+                  card.priority ? (
-+                    <Badge variant="info">
-+                      <T>Prioritized</T>
-+                    </Badge>
-+                  ) : card.id.startsWith("scan-") ? (
-+                    <Badge variant="secondary">
-+                      <T>Scan</T>
-+                    </Badge>
-+                  ) : null
-+                ) : (
-+                  !card.manualCard && <Status issue={card} />
-+                );
-+                const threadId = card.threadId;
-+                const isWatching = Boolean(threadId && activeThreadId === threadId);
-+                const hasFooter = Boolean(statusNode) || Boolean(threadId && onOpenThread);
-+                return (
-+                  <div
-+                    key={key(card)}
-+                    className={cn(
-+                      "group/card flex min-w-0 flex-col rounded-lg border bg-background transition-colors hover:border-foreground/30",
-+                      isWatching && "border-info/70 ring-1 ring-inset ring-info/40",
-+                    )}
-+                  >
-+                    <button
-+                      type="button"
-+                      aria-haspopup="dialog"
-+                      onClick={() => setSelected(key(card))}
-+                      className={cn(
-+                        "block w-full min-w-0 cursor-pointer space-y-2 rounded-lg text-start focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-+                        hasFooter ? "px-3 pt-3 pb-2" : "p-3",
-+                      )}
-+                    >
-+                      <div className="flex items-center justify-between gap-2">
-+                        <ProjectLabel source={card} />
-+                        {live ? (
-+                          <span className="shrink-0 font-mono text-3xs leading-none text-muted-foreground tabular-nums">
-+                            {`${liveStageStep(live.stage) + 1}/4`}
-+                          </span>
-+                        ) : (
-+                          model && (
-+                            <span
-+                              className={cn(
-+                                "shrink-0 rounded-sm px-1.5 py-0.5 text-3xs leading-none font-medium",
-+                                model === "neon"
-+                                  ? "bg-info/15 text-info-foreground"
-+                                  : "bg-muted text-muted-foreground",
-+                              )}
-+                            >
-+                              <ActorName actor={model} />
-+                            </span>
-+                          )
-+                        )}
-+                      </div>
-+                      <span className="block text-sm leading-5 font-medium wrap-anywhere">
-+                        {cardTitle(card)}
-+                      </span>
-+                      {live && <LiveStepTracker live={live} nowMs={nowMs} variant="card" />}
-+                      {attachments.length > 0 && (
-+                        <CardAttachments
-+                          port={card.feed.port}
-+                          attachments={attachments}
-+                          fallbackAlt={cardTitle(card)}
-+                          variant="thumb"
-+                        />
-+                      )}
-+                      {blurb && (
-+                        <span className="line-clamp-2 block text-xs leading-4 text-muted-foreground wrap-anywhere">
-+                          {blurb}
-+                        </span>
-+                      )}
-+                    </button>
-+                    {hasFooter && (
-+                      <div className="flex flex-wrap items-center gap-1.5 px-3 pb-3">
-+                        {statusNode}
-+                        {threadId && onOpenThread && (
-+                          <Button
-+                            size="xs"
-+                            variant={isWatching ? "secondary" : "ghost"}
-+                            aria-pressed={isWatching}
-+                            className="ms-auto"
-+                            onClick={() => onOpenThread(threadId)}
-+                          >
-+                            {stage === "working" && !isWatching && (
-+                              <span aria-hidden className="size-1.5 rounded-full bg-success" />
-+                            )}
-+                            <MessagesSquareIcon aria-hidden />
-+                            {isWatching ? (
-+                              <T>Watching</T>
-+                            ) : stage === "working" ? (
-+                              <T>Live</T>
-+                            ) : (
-+                              <T>Thread</T>
-+                            )}
-+                          </Button>
-+                        )}
-+                      </div>
-+                    )}
-+                  </div>
-+                );
-+              })}
-+              {!cards.length && (
-+                <p className="py-5 text-center text-xs text-muted-foreground">
-+                  {filtered ? <T>No matches</T> : <T>No cards</T>}
++              <div className="grid grid-cols-1 gap-3 @2xl:grid-cols-2">
++                {attentionCards.map((card) => renderCard(card, "review"))}
++              </div>
++            </section>
++          )}
++
++          {(!filtered || workingCards.length > 0) && (
++            <section className="space-y-2.5">
++              <h2 className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
++                <span aria-hidden className="size-2 rounded-full bg-info" />
++                <T>Running now</T>
++                <span className="tabular-nums">{workingCards.length}</span>
++              </h2>
++              {workingCards.length > 0 ? (
++                <div className="grid grid-cols-1 gap-3 @2xl:grid-cols-2">
++                  {workingCards.map((card) => renderCard(card, "working"))}
++                </div>
++              ) : (
++                <p className="rounded-xl border border-dashed px-4 py-4 text-center text-xs text-muted-foreground">
++                  <T>Nothing running right now.</T>
 +                </p>
 +              )}
 +            </section>
-+          );
-+        })}
-+      </div>
++          )}
++
++          {backlogCards.length > 0 && (
++            <section className="space-y-2.5">
++              <h2 className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
++                <span aria-hidden className="size-2 rounded-full bg-muted-foreground/60" />
++                <T>Up next</T>
++                <span className="tabular-nums">{backlogCards.length}</span>
++              </h2>
++              <div className="divide-y overflow-hidden rounded-xl border bg-background">
++                {backlogCards.map((card, idx) => {
++                  const model = cardModel(card);
++                  return (
++                    <button
++                      key={key(card)}
++                      type="button"
++                      aria-haspopup="dialog"
++                      onClick={() => setSelected(key(card))}
++                      className="flex w-full min-w-0 cursor-pointer items-center gap-3 px-3.5 py-2.5 text-start transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++                    >
++                      <span className="w-5 shrink-0 font-mono text-2xs text-muted-foreground tabular-nums">
++                        {card.waitingFor?.length ? "—" : `#${idx + 1}`}
++                      </span>
++                      {showProjectOnQueue && (
++                        <ProjectFavicon
++                          project={card.project}
++                          fallbackProjects={card.project.fallbackProjects}
++                          className="size-3.5 shrink-0"
++                        />
++                      )}
++                      <span className="min-w-0 flex-1 truncate text-sm font-medium">
++                        {cardTitle(card)}
++                      </span>
++                      <span className="flex shrink-0 items-center gap-1.5">
++                        {card.waitingFor?.length ? (
++                          <Status issue={card} />
++                        ) : card.priority ? (
++                          <Badge variant="info">
++                            <T>Prioritized</T>
++                          </Badge>
++                        ) : card.id.startsWith("scan-") ? (
++                          <Badge variant="secondary">
++                            <T>Scan</T>
++                          </Badge>
++                        ) : null}
++                        {model && (
++                          <span
++                            className={cn(
++                              "rounded-sm px-1.5 py-0.5 text-3xs leading-none font-medium",
++                              model === "neon"
++                                ? "bg-info/15 text-info-foreground"
++                                : "bg-muted text-muted-foreground",
++                            )}
++                          >
++                            <ActorName actor={model} />
++                          </span>
++                        )}
++                      </span>
++                    </button>
++                  );
++                })}
++              </div>
++            </section>
++          )}
++
++          {doneCards.length > 0 && (
++            <section className="space-y-2.5">
++              <div className="flex items-center justify-between gap-2">
++                <h2 className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
++                  <span aria-hidden className="size-2 rounded-full bg-success" />
++                  <T>Completed</T>
++                  <span className="tabular-nums">{doneCards.length}</span>
++                </h2>
++                {!filtered && doneCards.length > INITIAL_DONE_LIMIT && (
++                  <Button
++                    size="xs"
++                    variant="ghost"
++                    onClick={() => setShowAllDone((all) => !all)}
++                  >
++                    {showAllDone ? <T>Show recent</T> : gt`Show all (${doneCards.length})`}
++                  </Button>
++                )}
++              </div>
++              <div className="grid grid-cols-1 gap-3 @lg:grid-cols-2 @min-[56rem]:grid-cols-3">
++                {visibleDoneCards.map((card) => renderCard(card, "done"))}
++              </div>
++              {!filtered && !showAllDone && doneCards.length > INITIAL_DONE_LIMIT && (
++                <div className="flex justify-center pt-1">
++                  <Button size="sm" variant="outline" onClick={() => setShowAllDone(true)}>
++                    {gt`Show all ${doneCards.length} completed cards`}
++                  </Button>
++                </div>
++              )}
++            </section>
++          )}
++        </div>
++      )}
 +      {(create || current) && (
 +        <Dialog
 +          open
