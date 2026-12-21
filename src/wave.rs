@@ -154,6 +154,15 @@ fn landed(i: &Item) -> bool {
     i.stage == Stage::Applied && !i.commit.is_empty()
 }
 
+pub(crate) fn tracks(db: &Db, id: &str) -> bool {
+    let Some(s) = &db.wave else { return false };
+    s.cards.iter().any(|c| c == id)
+        || s.plan
+            .milestones
+            .iter()
+            .any(|m| m.existing.iter().any(|e| e == id))
+}
+
 pub fn summary(db: &Db) -> Option<V> {
     let s = db.wave.as_ref()?;
     let total = s.plan.milestones.len();

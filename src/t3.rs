@@ -9,6 +9,8 @@ pub struct Turn {
     run: String,
     #[serde(default)]
     plain_json: bool,
+    #[serde(default)]
+    worker_slot: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -102,6 +104,7 @@ fn launch(
     title: &str,
     message: String,
     schema: V,
+    worker_slot: Option<usize>,
 ) -> Result<Turn> {
     let (provider, model) = assignment_model(c, item);
     let plain_json = provider == "antigravity";
@@ -120,6 +123,7 @@ fn launch(
         thread: text(&reply, "threadId")?.into(),
         run: text(&reply, "runId")?.into(),
         plain_json,
+        worker_slot,
     })
 }
 
@@ -212,6 +216,7 @@ pub fn resume_saved(c: &Config, item: &mut Item, base: &str) -> Result<bool> {
         run: text(&probe, "runId")?.into(),
         plain_json,
         thread: thread.into(),
+        worker_slot: None,
     };
     let pending = probe["timedOut"] == true || probe["waitingForInput"] == true;
     if !pending && (!probe["output"].is_object() || !turn.owns_result(&probe)) {
@@ -340,12 +345,32 @@ pub fn execute(
         };
         let message = if item.reconciling.is_none() {
             format!(
-                "{message}\n\nOptional visual preview: if this task produces a meaningful visual demo (rendered frame, Studio screenshot, benchmark chart, or clear diagram), write one PNG/JPG/WEBP/SVG (<= 2 MB) to `.stoke-preview/preview.<ext>` and an optional one-line caption to `.stoke-preview/caption.txt` in the worktree root. Stoke displays it on your Board card and excludes `.stoke-preview/` from Git."
+                "{message}\n\nOptional attachments: if you have screenshots, rendered frames, or short clips to share on the card, save up to 4 PNG/JPG/WEBP/GIF/SVG (<= 4 MB) or MP4/WEBM (<= 25 MB) files in `.stoke-attachments/` (with an optional matching `<name>.txt` caption). Stoke attaches them to the card and excludes `.stoke-attachments/` from Git."
             )
         } else {
             message
         };
-        let turn = match launch(c, item, base, &title, message, schema) {
+        let worker_slot = {
+            let db = d.lock().unwrap();
+            let used: std::collections::HashSet<usize> = db
+                .items
+                .iter()
+                .filter(|i| i.id() != item.id())
+                .filter_map(|i| i.pending.as_ref()?.worker_slot)
+                .collect();
+            (0..).find(|slot| !used.contains(slot))
+        };
+        let message = if let Some(slot) = worker_slot
+            && let Some(target) = git::worker_target_dir(&c.repo, slot)
+        {
+            let target_str = target.display();
+            format!(
+                "{message}\n\nRust build cache: for all cargo commands, set `CARGO_TARGET_DIR={target_str}` and `CARGO_INCREMENTAL=0` (PowerShell: `$env:CARGO_TARGET_DIR='{target_str}'; $env:CARGO_INCREMENTAL='0'`) to reuse this repository's warm Cargo cache."
+            )
+        } else {
+            message
+        };
+        let turn = match launch(c, item, base, &title, message, schema, worker_slot) {
             Err(e) if e.is::<agents::RateLimited>() && item.reconciling.is_none() => {
                 item.order["preQuotaFeedback"] = json!(item.failure);
                 let n = item.order["quotaDelays"].as_u64().unwrap_or_default();
@@ -547,6 +572,7 @@ mod tests {
             thread: "assigned".into(),
             plain_json: false,
             run: "first".into(),
+            worker_slot: None,
         };
         let old = json!({"latestRunId":"second","branch":turn.branch,"worktreePath":dir.path(),"status":"interrupted"});
         let mut new = old.clone();
@@ -604,6 +630,7 @@ mod tests {
             thread: "mcp:launch:test".into(),
             plain_json: false,
             run: "first".into(),
+            worker_slot: None,
         };
         let mut r = json!({"latestRunId":"first","branch":turn.branch,"worktreePath":dir.path(),"status":"completed","output":{"status":"clear"}});
         let (_, path) = turn.completed(r.clone())?.unwrap();

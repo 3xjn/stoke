@@ -162,6 +162,24 @@ fn reset_slot(dir: &Path, source: &Path, head: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn worker_target_dir(repo: &Path, slot: usize) -> Option<PathBuf> {
+    if !repo.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let common = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()?;
+    let common_path = PathBuf::from(common.trim());
+    if !common_path.is_dir() {
+        return None;
+    }
+    let target = common_path.join(format!("stoke-worker-target-{slot}"));
+    std::fs::create_dir_all(&target).ok()?;
+    Some(target)
+}
+
 pub(crate) fn checkout_slot(repo: &Path, head: &str) -> Result<WorkSlot> {
     ensure!(
         matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -511,31 +529,33 @@ pub fn candidate_diff(
     let index = tmp.path().join("index");
     run(dir, Some(&index), &["read-tree", head], "")?;
     run(dir, Some(&index), &["add", "--all", "--", "."], "")?;
-    // Optional agent-dropped visual previews are harvested out-of-band and never committed.
-    if git(dir, &["ls-tree", "-d", head, "--", ".stoke-preview"])?
-        .trim()
-        .is_empty()
-    {
-        run(
-            dir,
-            Some(&index),
-            &[
-                "rm",
-                "-r",
-                "--cached",
-                "--ignore-unmatch",
-                "--",
-                ".stoke-preview",
-            ],
-            "",
-        )?;
-    } else {
-        run(
-            dir,
-            Some(&index),
-            &["restore", "--staged", "--source", head, "--", ".stoke-preview"],
-            "",
-        )?;
+    // Optional agent-dropped media attachments are harvested out-of-band and never committed.
+    for media_dir in [".stoke-attachments", ".stoke-preview"] {
+        if git(dir, &["ls-tree", "-d", head, "--", media_dir])?
+            .trim()
+            .is_empty()
+        {
+            run(
+                dir,
+                Some(&index),
+                &[
+                    "rm",
+                    "-r",
+                    "--cached",
+                    "--ignore-unmatch",
+                    "--",
+                    media_dir,
+                ],
+                "",
+            )?;
+        } else {
+            run(
+                dir,
+                Some(&index),
+                &["restore", "--staged", "--source", head, "--", media_dir],
+                "",
+            )?;
+        }
     }
     // Restore only tracked, modified generators in the private index. Additions
     // still require separate coverage and deletions still fail scope checks.
@@ -1719,22 +1739,29 @@ mod tests {
     }
 
     #[test]
-    fn stoke_preview_directory_is_excluded_from_candidate_diff() -> Result<()> {
+    fn stoke_attachments_directory_is_excluded_from_candidate_diff() -> Result<()> {
         let target = fixture()?;
         let repo = target.path();
         let base = head(repo, "main")?;
         let work = checkout(repo, &base)?;
         let dir = work.path();
+        fs::create_dir_all(dir.join(".stoke-attachments"))?;
+        fs::write(
+            dir.join(".stoke-attachments/frame.png"),
+            b"\x89PNG\r\n\x1a\nfake",
+        )?;
+        fs::write(dir.join(".stoke-attachments/frame.txt"), "Rendered frame")?;
         fs::create_dir_all(dir.join(".stoke-preview"))?;
         fs::write(
             dir.join(".stoke-preview/preview.png"),
             b"\x89PNG\r\n\x1a\nfake",
         )?;
-        fs::write(dir.join(".stoke-preview/caption.txt"), "Rendered demo frame")?;
         fs::write(dir.join(LIB), "pub fn answer()->u8 { 42 }\n")?;
         let (patch, paths, _) = candidate_diff(dir, &base, &validation(), true)?;
         assert_eq!(paths, [LIB]);
+        assert!(!patch.contains(".stoke-attachments"));
         assert!(!patch.contains(".stoke-preview"));
+        assert!(!patch.contains("frame.png"));
         assert!(!patch.contains("preview.png"));
         Ok(())
     }
@@ -1770,6 +1797,22 @@ mod tests {
         assert!(git(repo, &["status", "--porcelain"])?.trim().is_empty());
         drop(slot1);
         drop(reused);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_target_dir_allocates_per_slot_cache_for_rust_repos_only() -> Result<()> {
+        let target = fixture()?;
+        let repo = target.path();
+        let t0 = worker_target_dir(repo, 0).expect("rust repo target slot 0");
+        let t1 = worker_target_dir(repo, 1).expect("rust repo target slot 1");
+        assert_ne!(t0, t1);
+        assert!(t0.is_dir());
+        assert!(t1.is_dir());
+        assert_eq!(t0.file_name().and_then(|n| n.to_str()), Some("stoke-worker-target-0"));
+        assert_eq!(t1.file_name().and_then(|n| n.to_str()), Some("stoke-worker-target-1"));
+        let non_rust = tempfile::tempdir()?;
+        assert!(worker_target_dir(non_rust.path(), 0).is_none());
         Ok(())
     }
 }

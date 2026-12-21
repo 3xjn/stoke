@@ -63,8 +63,104 @@ fn fetch_target(repo: &Path, url: &str, branch: &str) -> Result<String> {
     .into())
 }
 
+const STALE_SCAN_HOURS: i64 = 4;
+
+fn last_touched(item: &Item) -> Option<DateTime<Utc>> {
+    let report_time = item.order["reports"].as_array().and_then(|reports| {
+        reports
+            .iter()
+            .filter_map(|r| r["created_at"].as_str()?.parse::<DateTime<Utc>>().ok())
+            .max()
+    });
+    let created = item.order["at"]
+        .as_str()
+        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+    match (report_time, created) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn has_live_dependent(db: &Db, id: &str) -> bool {
+    db.items.iter().any(|other| {
+        other.id() != id
+            && !matches!(other.stage, Stage::Applied | Stage::Archived | Stage::Clear)
+            && (other.order["dependsOn"]
+                .as_array()
+                .is_some_and(|deps| deps.iter().any(|d| d == id))
+                || other.order["report"]["unblocks"]["id"] == id)
+    })
+}
+
+/// Automatically archive unattended auto-discovered `scan-*` cards that are
+/// parked in `Blocked` and superseded either by an active roadmap or by newer
+/// commits on the target branch after a grace period.
+pub(crate) fn sweep_stale(
+    c: &Config,
+    db: &mut Db,
+    base: Option<&str>,
+    now: DateTime<Utc>,
+) -> bool {
+    let has_wave = db.wave.is_some();
+    let cutoff = now - chrono::Duration::hours(STALE_SCAN_HOURS);
+    let mut to_archive: Vec<(usize, &'static str)> = Vec::new();
+    for (idx, item) in db.items.iter().enumerate() {
+        let id = item.id();
+        if item.stage != Stage::Blocked
+            || !id.starts_with("scan-")
+            || item.order["manualCard"] == true
+            || wave::tracks(db, id)
+            || db.active_for(id).is_some()
+            || item.pending.is_some()
+            || item.reconciling.is_some()
+            || item.publication.is_some()
+            || item.report_checkpoint.is_some()
+            || item.check_input_at.is_some()
+            || item.resolution.is_some()
+            || item.order["adoptedCommits"].is_array()
+            || item.order["pullRequest"].is_object()
+            || has_live_dependent(db, id)
+        {
+            continue;
+        }
+        if has_wave {
+            to_archive.push((idx, "Archived automatically: superseded by active roadmap."));
+        } else if let Some(tip) = base
+            && !tip.is_empty()
+            && !item.base.is_empty()
+            && item.base != tip
+            && recovery_candidate(c, db, item, tip).is_none()
+            && last_touched(item).is_some_and(|t| t <= cutoff)
+        {
+            to_archive.push((
+                idx,
+                "Archived automatically: stale blocked scan superseded by newer commits.",
+            ));
+        }
+    }
+    if to_archive.is_empty() {
+        return false;
+    }
+    for (idx, reason) in to_archive {
+        let item = &mut db.items[idx];
+        item.stage = Stage::Archived;
+        item.order["staleArchived"] = true.into();
+        item.order["reason"] = reason.into();
+        item.revision += 1;
+        item.report("stale", "Stoke", reason);
+        eprintln!("{} {} {reason}", now, item.id());
+    }
+    true
+}
+
 pub fn scout(c: &Config, d: &Shared) -> Result<()> {
     if d.lock().unwrap().wave.is_some() {
+        {
+            let mut db = d.lock().unwrap();
+            if sweep_stale(c, &mut db, None, Utc::now()) {
+                c.save(&db)?;
+            }
+        }
         return wave::poll(c, d);
     }
     let deferred = {
@@ -75,6 +171,12 @@ pub fn scout(c: &Config, d: &Shared) -> Result<()> {
         return Ok(());
     }
     let base = target(c)?;
+    {
+        let mut db = d.lock().unwrap();
+        if sweep_stale(c, &mut db, Some(&base), Utc::now()) {
+            c.save(&db)?;
+        }
+    }
     discover_with(c, d, &base, |prior, blocked, goal, google| {
         let dir = git::checkout(&c.repo, &base)?;
         let Some(driver) = &c.game_benchmark else {
@@ -473,7 +575,7 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
                 patch.len() <= 480 * 1024,
                 "Patch too large for complete review"
             );
-            web::collect_preview(c, item, &dir);
+            web::collect_attachments(c, item, &dir);
             checkpoint::Candidate::new(item, result, started_from, patch, files, excluded)
         };
         let checkpoint::Candidate {
@@ -743,10 +845,12 @@ pub fn tick(c: &Config, d: &Shared) -> Result<Option<(Item, String)>> {
     }
     if c.auto_merge {
         let mut db = d.lock().unwrap();
-        if reports::collect(c, &mut db)? {
+        let now = Utc::now();
+        let collected = reports::collect(c, &mut db)?;
+        let swept = sweep_stale(c, &mut db, None, now);
+        if collected || swept {
             c.save(&db)?;
         }
-        let now = Utc::now();
         // Give a newly opened PR its first merge check before launching
         // another long task against a tip that is about to change.
         let settling = c.workers == 1
@@ -765,6 +869,7 @@ pub fn tick(c: &Config, d: &Shared) -> Result<Option<(Item, String)>> {
     let job = {
         let mut db = d.lock().unwrap();
         let mut changed = reports::collect(c, &mut db)?;
+        changed |= sweep_stale(c, &mut db, Some(&base), Utc::now());
         for i in &mut db.items {
             if matches!(i.stage, Stage::Ready | Stage::Apply)
                 && !publish::pending(c, i)
@@ -1392,6 +1497,102 @@ mod tests {
         assert_eq!(c.read()?.items.len(), 2);
         d.lock().unwrap().next = Utc::now();
         discover_with(&c, &d, "base", |_, _, _, _| panic!("paused scan"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_stale_archives_orphaned_and_moved_branch_blocked_scans_only() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let c = Config {
+            name: "demo".into(),
+            repo: tmp.path().into(),
+            repository: "org/demo".into(),
+            branch: "main".into(),
+            state: tmp.path().into(),
+            minutes: 30,
+            workers: 1,
+            port: 4031,
+            game_benchmark: None,
+            helium_execution: true,
+            gemini_discovery: false,
+            auto_pr: None,
+            auto_merge: false,
+            t3_bridge: PathBuf::new(),
+            available: vec!["project".into(), "feature".into()],
+        };
+        let now = Utc::now();
+        let old_ts = now - chrono::Duration::hours(5);
+        let fresh_ts = now - chrono::Duration::hours(1);
+
+        // Non-roadmap repo: stale blocked scan on moved base is archived;
+        // fresh (<4h), same-base, manual report, and depended-on scans stay put.
+        let mut db = Db::default();
+        let mut stale = Item::new("scan-old", "Old blocked scan", "ev".into());
+        stale.stage = Stage::Blocked;
+        stale.base = "aaa111".into();
+        stale.failure = "Independent review rejected the fix: wrong flags".into();
+        stale.order["at"] = json!(old_ts);
+
+        let mut fresh = Item::new("scan-fresh", "Fresh blocked scan", "ev".into());
+        fresh.stage = Stage::Blocked;
+        fresh.base = "aaa111".into();
+        fresh.failure = "Independent review rejected the fix: wrong flags".into();
+        fresh.order["at"] = json!(fresh_ts);
+
+        let mut same_base = Item::new("scan-same", "Same-base blocked scan", "ev".into());
+        same_base.stage = Stage::Blocked;
+        same_base.base = "bbb222".into();
+        same_base.failure = "Independent review rejected the fix: wrong flags".into();
+        same_base.order["at"] = json!(old_ts);
+
+        let mut manual = Item::new("report-user", "User card", "ev".into());
+        manual.stage = Stage::Blocked;
+        manual.base = "aaa111".into();
+        manual.failure = "Independent review rejected the fix: wrong flags".into();
+        manual.order["at"] = json!(old_ts);
+
+        let mut needed = Item::new("scan-needed", "Blocked scan with live dependent", "ev".into());
+        needed.stage = Stage::Blocked;
+        needed.base = "aaa111".into();
+        needed.failure = "Independent review rejected the fix: wrong flags".into();
+        needed.order["at"] = json!(old_ts);
+
+        let mut waiter = Item::new("report-waiter", "Waiting on scan-needed", "ev".into());
+        waiter.order["dependsOn"] = json!(["scan-needed"]);
+
+        db.items = vec![stale, fresh, same_base, manual, needed, waiter];
+        assert!(sweep_stale(&c, &mut db, Some("bbb222"), now));
+        assert_eq!(db.items[0].stage, Stage::Archived);
+        assert_eq!(db.items[0].order["staleArchived"], true);
+        assert_eq!(db.items[1].stage, Stage::Blocked);
+        assert_eq!(db.items[2].stage, Stage::Blocked);
+        assert_eq!(db.items[3].stage, Stage::Blocked);
+        assert_eq!(db.items[4].stage, Stage::Blocked);
+
+        // Active roadmap: immediately archives orphaned blocked scan-* cards
+        // while preserving carried milestone cards and manual report-* cards.
+        let mut carried = Item::new("scan-carried", "Carried milestone scan", "ev".into());
+        carried.stage = Stage::Blocked;
+        carried.failure = "rejected".into();
+        db.items.push(carried);
+        let plan: wave::Plan = serde_json::from_value(json!({
+            "project": "org/demo",
+            "outcome": "Ship feature",
+            "milestones": [{
+                "outcome": "M1",
+                "proof": "cargo test --locked --offline passes cleanly",
+                "existing": ["scan-carried"]
+            }]
+        }))?;
+        wave::prepare(&c, &mut db, plan)?;
+        assert!(sweep_stale(&c, &mut db, None, now));
+        // scan-fresh and scan-same are orphaned pre-roadmap scans -> archived.
+        assert_eq!(db.items[1].stage, Stage::Archived);
+        assert_eq!(db.items[2].stage, Stage::Archived);
+        // manual report-* card, scan-needed (has live dependent), and scan-carried stay Blocked.
+        assert_eq!(db.items[3].stage, Stage::Blocked);
+        assert_eq!(db.items[4].stage, Stage::Blocked);
+        assert_eq!(db.items[6].stage, Stage::Blocked);
         Ok(())
     }
 }

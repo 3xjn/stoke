@@ -169,6 +169,18 @@ fn token(secret: &str, i: &Item, action: &str) -> String {
 
 fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
     let mut o = i.order.clone();
+    if o.get("attachments")
+        .and_then(V::as_array)
+        .is_none_or(Vec::is_empty)
+        && let Some(file) = o["preview"]["file"].as_str()
+        && let Some((kind, mime, _)) = safe_media_file(file)
+    {
+        let mut entry = json!({ "file": file, "kind": kind, "mime": mime });
+        if let Some(caption) = o["preview"]["caption"].as_str() {
+            entry["caption"] = caption.into();
+        }
+        o["attachments"] = json!([entry]);
+    }
     let active = db.active_for(i.id());
     let waiting = board::waiting_for(db, i);
     board::annotate(i, active, &waiting, &mut o);
@@ -246,6 +258,7 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
             t["message"] = message.into();
             t["status"] =
                 if i.order["pullRequest"]["status"] == "blocked" || i.publish_to != c.auto_pr {
+                    t["dismiss"] = token(secret, i, "dismiss").into();
                     "blocked"
                 } else {
                     "testing"
@@ -263,11 +276,13 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
             {
                 t["status"] = "ready".into();
                 t["token"] = token(secret, i, "apply").into();
+                t["dismiss"] = token(secret, i, "dismiss").into();
                 if i.resolution.is_some() {
                     t["message"]="Conflict resolved and tested with local edits. Apply commits only the original fix and preserves the local work as unstaged changes.".into();
                 }
             } else {
                 t["status"] = "blocked".into();
+                t["dismiss"] = token(secret, i, "dismiss").into();
                 t["message"]="Local changes overlap this patch or affect the index. Stoke will recheck automatically when the files change.".into();
             }
         }
@@ -279,6 +294,7 @@ fn view(c: &Config, db: &Db, i: &Item, secret: &str, base: &str) -> V {
             )
             .into();
             t["retry"] = token(secret, i, "retry-recovery").into();
+            t["dismiss"] = token(secret, i, "dismiss").into();
         }
         _ => {
             t["status"] = "recovering".into();
@@ -349,22 +365,26 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
     ensure!(!c.state.join("drain").exists(), "draining");
     ensure!(db.active_for(id).is_none(), "Task already running");
     ensure!(
-        db.items
-            .iter()
-            .find(|i| i.id() == id)
-            .is_some_and(|i| board::waiting_for(&db, i).is_empty()),
+        op == "dismiss"
+            || db
+                .items
+                .iter()
+                .find(|i| i.id() == id)
+                .is_some_and(|i| board::waiting_for(&db, i).is_empty()),
         "Waiting for prerequisites to land"
     );
-    let item = db
+    let idx = db
         .items
-        .iter_mut()
-        .find(|i| i.id() == id)
+        .iter()
+        .position(|i| i.id() == id)
         .context("unknown task")?;
     ensure!(
-        raw.len() == 64 && raw == token(secret, item, op),
+        raw.len() == 64 && raw == token(secret, &db.items[idx], op),
         "stale approval"
     );
-    let old = item.clone();
+    let old_items = db.items.clone();
+    let item = &mut db.items[idx];
+    let mut dismissed_id: Option<String> = None;
     match (op, &item.stage) {
         ("apply", Stage::Ready) => {
             ensure!(
@@ -394,28 +414,57 @@ fn action(c: &Config, d: &Shared, secret: &str, id: &str, op: &str, raw: &str) -
             item.attempts = 0;
             item.stage = retry_stage(item);
         }
+        ("dismiss", Stage::Blocked | Stage::Ready) => {
+            ensure!(!publish::busy(c, item), "Publishing this fix");
+            ensure!(
+                !item.order["pullRequest"].is_object()
+                    || item.order["pullRequest"]["status"] == "blocked",
+                "Pull request is still active"
+            );
+            dismissed_id = Some(item.id().to_owned());
+            item.stage = Stage::Archived;
+            item.pending = None;
+            item.reconciling = None;
+            item.resolution = None;
+            item.check_input_at = None;
+            item.order["dismissed"] = true.into();
+            item.order["reason"] = "Dismissed from review.".into();
+            item.report("dismiss", "Stoke", "Dismissed from review.");
+        }
         _ => anyhow::bail!("unavailable"),
     }
     item.revision += 1;
+    if let Some(dismissed) = dismissed_id {
+        for other in &mut db.items {
+            if let Some(deps) = other.order["dependsOn"].as_array_mut() {
+                deps.retain(|v| v.as_str() != Some(dismissed.as_str()));
+            }
+        }
+    }
     if let Err(e) = c.save(&db) {
-        *db.items.iter_mut().find(|i| i.id() == id).unwrap() = old;
+        db.items = old_items;
         return Err(e);
     }
     Ok(())
 }
-const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_VIDEO_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_ATTACHMENTS: usize = 4;
 
-fn preview_mime(ext: &str) -> Option<&'static str> {
+fn media_info(ext: &str) -> Option<(&'static str, &'static str, u64)> {
     match ext {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "svg" => Some("image/svg+xml"),
+        "png" => Some(("image", "image/png", MAX_IMAGE_BYTES)),
+        "jpg" | "jpeg" => Some(("image", "image/jpeg", MAX_IMAGE_BYTES)),
+        "webp" => Some(("image", "image/webp", MAX_IMAGE_BYTES)),
+        "gif" => Some(("image", "image/gif", MAX_IMAGE_BYTES)),
+        "svg" => Some(("image", "image/svg+xml", MAX_IMAGE_BYTES)),
+        "mp4" => Some(("video", "video/mp4", MAX_VIDEO_BYTES)),
+        "webm" => Some(("video", "video/webm", MAX_VIDEO_BYTES)),
         _ => None,
     }
 }
 
-fn safe_preview_file(file: &str) -> Option<&'static str> {
+fn safe_media_file(file: &str) -> Option<(&'static str, &'static str, u64)> {
     if file.is_empty()
         || file.len() > 160
         || file.starts_with('.')
@@ -427,11 +476,14 @@ fn safe_preview_file(file: &str) -> Option<&'static str> {
         return None;
     }
     let (_, ext) = file.rsplit_once('.')?;
-    preview_mime(ext)
+    media_info(&ext.to_ascii_lowercase())
 }
 
-fn valid_preview_bytes(ext: &str, bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() as u64 > MAX_PREVIEW_BYTES {
+fn valid_media_bytes(ext: &str, bytes: &[u8]) -> bool {
+    let Some((_, _, max_bytes)) = media_info(ext) else {
+        return false;
+    };
+    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
         return false;
     }
     match ext {
@@ -440,6 +492,9 @@ fn valid_preview_bytes(ext: &str, bytes: &[u8]) -> bool {
             bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
         }
         "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "gif" => bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")),
+        "mp4" => bytes.len() >= 12 && &bytes[4..8] == b"ftyp",
+        "webm" => bytes.len() >= 4 && bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
         "svg" => {
             let Ok(text) = std::str::from_utf8(bytes) else {
                 return false;
@@ -469,29 +524,83 @@ fn valid_preview_bytes(ext: &str, bytes: &[u8]) -> bool {
     }
 }
 
-pub(crate) fn collect_preview(c: &Config, item: &mut Item, dir: &Path) {
-    let preview_dir = dir.join(".stoke-preview");
-    let Ok(dir_meta) = fs::symlink_metadata(&preview_dir) else {
-        return;
+fn read_caption(path: &Path) -> Option<String> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file() && m.len() <= 2048)
+        .and_then(|_| fs::read_to_string(path).ok())
+        .map(|raw| {
+            raw.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(200)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn collect_from_dir(media_dir: &Path, legacy: bool) -> Vec<(String, String, &'static str, &'static str, Vec<u8>, Option<String>)> {
+    let Ok(dir_meta) = fs::symlink_metadata(media_dir) else {
+        return Vec::new();
     };
     if !dir_meta.file_type().is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(media_dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort();
+
+    let mut out = Vec::new();
+    for name in names {
+        if out.len() >= MAX_ATTACHMENTS {
+            break;
+        }
+        let Some((stem, raw_ext)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let ext = raw_ext.to_ascii_lowercase();
+        let Some((kind, mime, max_bytes)) = media_info(&ext) else {
+            continue;
+        };
+        if legacy && stem != "preview" {
+            continue;
+        }
+        let path = media_dir.join(&name);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > max_bytes {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if !valid_media_bytes(&ext, &bytes) {
+            continue;
+        }
+        let caption = read_caption(&media_dir.join(format!("{stem}.txt")))
+            .or_else(|| legacy.then(|| read_caption(&media_dir.join("caption.txt"))).flatten());
+        out.push((name, ext, kind, mime, bytes, caption));
+    }
+    out
+}
+
+pub(crate) fn collect_attachments(c: &Config, item: &mut Item, dir: &Path) {
+    let mut collected = collect_from_dir(&dir.join(".stoke-attachments"), false);
+    if collected.is_empty() {
+        collected = collect_from_dir(&dir.join(".stoke-preview"), true);
+    }
+    if collected.is_empty() {
         return;
     }
-    let found = ["png", "jpg", "jpeg", "webp", "svg"]
-        .into_iter()
-        .find_map(|ext| {
-            let path = preview_dir.join(format!("preview.{ext}"));
-            let meta = fs::symlink_metadata(&path).ok()?;
-            if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_PREVIEW_BYTES {
-                return None;
-            }
-            let bytes = fs::read(&path).ok()?;
-            valid_preview_bytes(ext, &bytes).then_some((ext, bytes))
-        });
-    let Some((ext, bytes)) = found else {
-        return;
-    };
-    let dest_dir = c.state.join("previews");
+    let dest_dir = c.state.join("media");
     if fs::create_dir_all(&dest_dir).is_err() {
         return;
     }
@@ -507,57 +616,128 @@ pub(crate) fn collect_preview(c: &Config, item: &mut Item, dir: &Path) {
         })
         .take(80)
         .collect();
-    let hash = format!("{:x}", Sha256::digest(&bytes));
-    let filename = format!("{safe_id}-{}.{}", &hash[..10], ext);
-    if fs::write(dest_dir.join(&filename), &bytes).is_err() {
+
+    let mut old_files: Vec<String> = item.order["attachments"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v["file"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(old_preview) = item.order["preview"]["file"].as_str() {
+        old_files.push(old_preview.to_owned());
+    }
+
+    let mut entries = Vec::new();
+    let mut new_files = Vec::new();
+    for (idx, (orig_name, ext, kind, mime, bytes, caption)) in collected.into_iter().enumerate() {
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let filename = format!("{safe_id}-{idx}-{}.{}", &hash[..10], ext);
+        if fs::write(dest_dir.join(&filename), &bytes).is_err() {
+            continue;
+        }
+        let mut entry = json!({
+            "file": filename,
+            "kind": kind,
+            "mime": mime,
+            "name": orig_name,
+        });
+        if let Some(caption) = caption {
+            entry["caption"] = caption.into();
+        }
+        new_files.push(filename);
+        entries.push(entry);
+    }
+    if entries.is_empty() {
         return;
     }
-    if let Some(old) = item.order["preview"]["file"].as_str()
-        && old != filename
-        && safe_preview_file(old).is_some()
-    {
-        let _ = fs::remove_file(dest_dir.join(old));
+    for old in old_files {
+        if !new_files.iter().any(|f| f == &old) && safe_media_file(&old).is_some() {
+            let _ = fs::remove_file(dest_dir.join(&old));
+            let _ = fs::remove_file(c.state.join("previews").join(&old));
+        }
     }
-    let caption = {
-        let cap_path = preview_dir.join("caption.txt");
-        fs::symlink_metadata(&cap_path)
-            .ok()
-            .filter(|m| m.file_type().is_file() && m.len() <= 2048)
-            .and_then(|_| fs::read_to_string(&cap_path).ok())
-            .map(|raw| {
-                raw.split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
-            })
-            .filter(|s| !s.is_empty())
-    };
-    let mut entry = json!({ "file": filename });
-    if let Some(caption) = caption {
-        entry["caption"] = caption.into();
+    item.order["attachments"] = json!(entries);
+    if let Some(map) = item.order.as_object_mut() {
+        map.remove("preview");
     }
-    item.order["preview"] = entry;
 }
 
-fn serve_preview(req: Request, c: &Config, file: &str) -> Result<()> {
-    let Some(mime) = safe_preview_file(file) else {
+fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') || total == 0 {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix: usize = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        Some((start, total - 1))
+    } else {
+        let start: usize = start_s.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if end_s.is_empty() {
+            total - 1
+        } else {
+            end_s.parse::<usize>().ok()?.min(total - 1)
+        };
+        (start <= end).then_some((start, end))
+    }
+}
+
+fn serve_media(req: Request, c: &Config, file: &str) -> Result<()> {
+    let Some((_, mime, max_bytes)) = safe_media_file(file) else {
         return respond(req, 404, V::Null);
     };
-    let path = c.state.join("previews").join(file);
+    let primary = c.state.join("media").join(file);
+    let legacy = c.state.join("previews").join(file);
+    let path = if fs::symlink_metadata(&primary).is_ok() {
+        primary
+    } else {
+        legacy
+    };
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return respond(req, 404, V::Null);
     };
-    if !meta.file_type().is_file() || meta.len() > MAX_PREVIEW_BYTES {
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
         return respond(req, 404, V::Null);
     }
     let Ok(bytes) = fs::read(&path) else {
         return respond(req, 404, V::Null);
     };
-    let mut response = Response::from_data(bytes).with_status_code(200);
+    let total = bytes.len();
+    let range_hdr = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .map(|h| h.value.as_str().to_owned());
+
+    let mut response = if let Some(hdr) = range_hdr {
+        if let Some((start, end)) = parse_byte_range(&hdr, total) {
+            let mut r = Response::from_data(bytes[start..=end].to_vec()).with_status_code(206);
+            r.add_header(
+                Header::from_bytes("Content-Range", format!("bytes {start}-{end}/{total}"))
+                    .unwrap(),
+            );
+            r
+        } else {
+            let mut r = Response::from_data(Vec::new()).with_status_code(416);
+            r.add_header(Header::from_bytes("Content-Range", format!("bytes */{total}")).unwrap());
+            req.respond(r)?;
+            return Ok(());
+        }
+    } else {
+        Response::from_data(bytes).with_status_code(200)
+    };
     for (k, v) in [
         ("Content-Type", mime),
+        ("Accept-Ranges", "bytes"),
         ("Cache-Control", "public, max-age=86400, immutable"),
         ("X-Content-Type-Options", "nosniff"),
         ("Access-Control-Allow-Origin", "t3code://app"),
@@ -666,8 +846,8 @@ pub fn handle(mut req: Request, c: &Config, d: &Shared, secret: &str) -> Result<
                 ),
             )
         }
-        (Method::Get, ["", "api", "history", "preview", file]) => {
-            return serve_preview(req, c, file);
+        (Method::Get, ["", "api", "history", "media" | "preview", file]) => {
+            return serve_media(req, c, file);
         }
         (Method::Get, ["", "api", "history", "commit", sha])
             if (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()) =>
@@ -901,7 +1081,57 @@ mod tests {
     }
 
     #[test]
-    fn preview_collection_validates_formats_sanitizes_svg_and_blocks_traversal() -> Result<()> {
+    fn dismiss_archives_blocked_card_and_unblocks_dependents() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let c = Config {
+            name: "PS2lift".into(),
+            repository: "3xjn/ps2lift".into(),
+            state: root.path().to_owned(),
+            repo: root.path().join("repo"),
+            branch: "main".into(),
+            port: 3940,
+            minutes: 30,
+            workers: 1,
+            auto_pr: None,
+            auto_merge: false,
+            game_benchmark: None,
+            helium_execution: false,
+            gemini_discovery: false,
+            t3_bridge: PathBuf::new(),
+            available: settings::defaults(),
+        };
+        let mut db = c.read()?;
+        let mut blocked = Item::new("scan-stale", "Old COP1 scan", "evidence".into());
+        blocked.stage = Stage::Blocked;
+        blocked.failure = "Independent review rejected the fix".into();
+        let mut dependent = Item::new("report-next", "Follow up", "evidence".into());
+        dependent.order["dependsOn"] = json!(["scan-stale"]);
+        let v = view(&c, &db, &blocked, "secret", "tip");
+        let dismiss = v["transfer"]["dismiss"]
+            .as_str()
+            .context("missing dismiss token")?
+            .to_owned();
+        let retry = v["transfer"]["retry"]
+            .as_str()
+            .context("missing retry token")?
+            .to_owned();
+        db.items.push(blocked);
+        db.items.push(dependent);
+        let shared = Arc::new(Mutex::new(db));
+        // Wrong action token is rejected.
+        assert!(action(&c, &shared, "secret", "scan-stale", "dismiss", &retry).is_err());
+        action(&c, &shared, "secret", "scan-stale", "dismiss", &dismiss)?;
+        // Token cannot be replayed after archiving.
+        assert!(action(&c, &shared, "secret", "scan-stale", "dismiss", &dismiss).is_err());
+        let saved = c.read()?;
+        assert_eq!(saved.items[0].stage, Stage::Archived);
+        assert_eq!(saved.items[0].order["dismissed"], true);
+        assert_eq!(saved.items[1].order["dependsOn"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn media_attachment_collection_validates_images_videos_svg_and_traversal() -> Result<()> {
         let root = tempfile::tempdir()?;
         let work = tempfile::tempdir()?;
         let c: Config = serde_json::from_value(json!({
@@ -911,66 +1141,88 @@ mod tests {
         let mut item = Item::new("report-abc123", "Render textured quad", String::new());
 
         // Safe filename checks
-        assert_eq!(safe_preview_file("report-abc123-deadbeef01.png"), Some("image/png"));
-        assert_eq!(safe_preview_file("demo.svg"), Some("image/svg+xml"));
-        assert_eq!(safe_preview_file("../escape.png"), None);
-        assert_eq!(safe_preview_file(".hidden.png"), None);
-        assert_eq!(safe_preview_file("sub/file.png"), None);
-        assert_eq!(safe_preview_file("index.html"), None);
+        assert_eq!(
+            safe_media_file("report-abc123-0-deadbeef01.png").map(|(k, m, _)| (k, m)),
+            Some(("image", "image/png"))
+        );
+        assert_eq!(
+            safe_media_file("clip.mp4").map(|(k, m, _)| (k, m)),
+            Some(("video", "video/mp4"))
+        );
+        assert_eq!(
+            safe_media_file("clip.webm").map(|(k, m, _)| (k, m)),
+            Some(("video", "video/webm"))
+        );
+        assert_eq!(
+            safe_media_file("frame.svg").map(|(k, m, _)| (k, m)),
+            Some(("image", "image/svg+xml"))
+        );
+        assert_eq!(safe_media_file("../escape.png"), None);
+        assert_eq!(safe_media_file(".hidden.png"), None);
+        assert_eq!(safe_media_file("sub/file.png"), None);
+        assert_eq!(safe_media_file("index.html"), None);
 
-        // Reject invalid PNG magic bytes
-        fs::create_dir_all(work.path().join(".stoke-preview"))?;
-        fs::write(work.path().join(".stoke-preview/preview.png"), b"not a png")?;
-        collect_preview(&c, &mut item, work.path());
-        assert!(item.order.get("preview").is_none());
+        // Byte-range parsing for video streaming
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_byte_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_byte_range("bytes=1000-1001", 1000), None);
 
-        // Reject unsafe SVG with script or event handler
-        fs::remove_file(work.path().join(".stoke-preview/preview.png"))?;
+        // Reject invalid PNG / MP4 magic bytes and unsafe SVG
+        let dir = work.path().join(".stoke-attachments");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("bad.png"), b"not a png")?;
+        fs::write(dir.join("bad.mp4"), b"not an mp4 file")?;
         fs::write(
-            work.path().join(".stoke-preview/preview.svg"),
+            dir.join("xss.svg"),
             "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
         )?;
-        collect_preview(&c, &mut item, work.path());
-        assert!(item.order.get("preview").is_none());
-        fs::write(
-            work.path().join(".stoke-preview/preview.svg"),
-            "<svg onload='alert(1)'></svg>",
-        )?;
-        collect_preview(&c, &mut item, work.path());
-        assert!(item.order.get("preview").is_none());
+        fs::write(dir.join("ev.svg"), "<svg onload='alert(1)'></svg>")?;
+        collect_attachments(&c, &mut item, work.path());
+        assert!(item.order.get("attachments").is_none());
 
-        // Accept valid PNG + caption
-        fs::remove_file(work.path().join(".stoke-preview/preview.svg"))?;
+        // Accept valid PNG + MP4 with matching per-file captions
         let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
-        fs::write(work.path().join(".stoke-preview/preview.png"), png)?;
+        let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00";
+        fs::write(dir.join("01-frame.png"), png)?;
         fs::write(
-            work.path().join(".stoke-preview/caption.txt"),
+            dir.join("01-frame.txt"),
             "  Textured   PS2   corridor\nrendered at 160x120  ",
         )?;
-        collect_preview(&c, &mut item, work.path());
-        let first_file = item.order["preview"]["file"]
-            .as_str()
-            .expect("preview file")
-            .to_owned();
-        assert!(first_file.starts_with("report-abc123-"));
-        assert!(first_file.ends_with(".png"));
+        fs::write(dir.join("02-clip.mp4"), mp4)?;
+        fs::write(dir.join("02-clip.txt"), "Live rotation capture")?;
+        collect_attachments(&c, &mut item, work.path());
+
+        let list = item.order["attachments"]
+            .as_array()
+            .expect("attachments array");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["kind"], "image");
+        assert_eq!(list[0]["mime"], "image/png");
         assert_eq!(
-            item.order["preview"]["caption"],
+            list[0]["caption"],
             "Textured PS2 corridor rendered at 160x120"
         );
-        assert_eq!(fs::read(root.path().join("previews").join(&first_file))?, png);
+        assert_eq!(list[1]["kind"], "video");
+        assert_eq!(list[1]["mime"], "video/mp4");
+        assert_eq!(list[1]["caption"], "Live rotation capture");
+        let first_png = list[0]["file"].as_str().unwrap().to_owned();
+        let first_mp4 = list[1]["file"].as_str().unwrap().to_owned();
+        assert_eq!(fs::read(root.path().join("media").join(&first_png))?, png);
+        assert_eq!(fs::read(root.path().join("media").join(&first_mp4))?, mp4);
 
-        // Updating preview removes old preview file
+        // Updating attachments removes replaced files
+        fs::remove_file(dir.join("02-clip.mp4"))?;
         let png2 = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR2";
-        fs::write(work.path().join(".stoke-preview/preview.png"), png2)?;
-        collect_preview(&c, &mut item, work.path());
-        let second_file = item.order["preview"]["file"].as_str().unwrap().to_owned();
-        assert_ne!(first_file, second_file);
-        assert!(!root.path().join("previews").join(&first_file).exists());
-        assert_eq!(
-            fs::read(root.path().join("previews").join(&second_file))?,
-            png2
-        );
+        fs::write(dir.join("01-frame.png"), png2)?;
+        collect_attachments(&c, &mut item, work.path());
+        let list2 = item.order["attachments"].as_array().unwrap();
+        assert_eq!(list2.len(), 1);
+        let second_png = list2[0]["file"].as_str().unwrap().to_owned();
+        assert_ne!(first_png, second_png);
+        assert!(!root.path().join("media").join(&first_png).exists());
+        assert!(!root.path().join("media").join(&first_mp4).exists());
+        assert_eq!(fs::read(root.path().join("media").join(&second_png))?, png2);
         Ok(())
     }
 }
