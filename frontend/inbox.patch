@@ -1849,7 +1849,7 @@ diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,2332 @@
+@@ -0,0 +1,2347 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -3023,6 +3023,13 @@ new file mode 100644
 +    reviewingNow ? issue.live?.actor : (reviewReport?.model ?? approved?.model),
 +  );
 +
++  const latestCheck = issue.reports.toReversed().find((r) => r.skill === "check" || r.skill === "scope");
++  const state = outcome(issue);
++  const blocked =
++    state === "blocked" || state === "apply-blocked" || state === "failed" || issue.workStatus === "blocked";
++  const blockDetail =
++    latestCheck?.summary.trim() || issue.transfer?.message?.trim() || issue.reason.trim() || undefined;
++
 +  const verdict = reviewingNow
 +    ? {
 +        tone: "info" as const,
@@ -3043,7 +3050,7 @@ new file mode 100644
 +            issue.live?.detail ||
 +            gt`Running the project checks in an isolated checkout before sending the patch to review.`,
 +        }
-+      : approved || outcome(issue) === "applied" || outcome(issue) === "ready"
++      : approved || state === "applied" || state === "ready"
 +        ? {
 +            tone: "success" as const,
 +            label: gt`Approved`,
@@ -3061,13 +3068,21 @@ new file mode 100644
 +              elapsed: null,
 +              detail: rejection.summary.replace(/^Independent review rejected the fix:\s*/i, ""),
 +            }
-+          : {
-+              tone: "neutral" as const,
-+              label: gt`Pending review`,
-+              actor: undefined,
-+              elapsed: null,
-+              detail: undefined,
-+            };
++          : blocked
++            ? {
++                tone: "warning" as const,
++                label: gt`Blocked`,
++                actor: shortActor(latestCheck?.model) ?? ("stoke" as const),
++                elapsed: null,
++                detail: blockDetail,
++              }
++            : {
++                tone: "neutral" as const,
++                label: gt`Pending review`,
++                actor: undefined,
++                elapsed: null,
++                detail: undefined,
++              };
 +
 +  return (
 +    <div className="min-w-0 max-w-3xl space-y-5">
