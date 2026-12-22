@@ -182,7 +182,8 @@ pub fn scout(c: &Config, d: &Shared) -> Result<()> {
             db.next > now || db.cooling_down(now)
         }
     };
-    if deferred || Work::load(c)?.paused {
+    // New findings on a broken branch would only describe the breakage.
+    if deferred || health::red(&d.lock().unwrap()) || Work::load(c)?.paused {
         return Ok(());
     }
     let base = target(c)?;
@@ -742,6 +743,8 @@ fn evaluate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<bool>
     }
     if let Err(err) = result {
         item.failure = format!("{err:#}").chars().take(1000).collect();
+        // If this base turns out to be broken, the card is retried once it is repaired.
+        item.order["failedOn"] = base.into();
         eprintln!("{} {} {}", Utc::now(), item.id(), item.failure);
         let msg = item.failure.clone();
         item.report("check", "Stoke", &msg);
@@ -1043,9 +1046,10 @@ fn diagnosis_target(item: &Item) -> Option<&str> {
     validation::failed_benchmark(&item.failure)
 }
 
-fn next_job(db: &Db, paused: bool, now: DateTime<Utc>) -> Option<usize> {
-    queue(db, paused, now).first().copied().or_else(|| {
-        if paused || !db.active.is_empty() {
+pub(crate) fn next_job(db: &Db, paused: bool, now: DateTime<Utc>) -> Option<usize> {
+    let mut ready = queue(db, paused, now).into_iter();
+    ready.find(|&idx| health::allows(db, &db.items[idx])).or_else(|| {
+        if paused || !db.active.is_empty() || health::red(db) {
             return None;
         }
         db.items.iter().position(|i| {

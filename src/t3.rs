@@ -370,6 +370,25 @@ pub fn execute(
         } else {
             message
         };
+        let gated = std::env::current_exe()
+            .map(|exe| exe.with_file_name(if cfg!(windows) { "stoke-cargo.exe" } else { "stoke-cargo" }))
+            .ok()
+            .filter(|path| path.is_file() && c.repo.join("Cargo.toml").is_file());
+        let message = if let Some(path) = gated {
+            format!(
+                "{message}\n\nShared build queue: this machine runs several workers at once. Never call `cargo` directly. Run `{}` in its place with the same arguments (for example `{0} test --locked`). It may print that it is waiting for a build slot or memory. That is normal: allow a long command timeout, let it finish and do not start a second build meanwhile.",
+                path.display()
+            )
+        } else {
+            message
+        };
+        let message = if health::repairs(item) {
+            format!(
+                "{message}\n\nBranch repair: this card alone may correct an existing assertion that a recent commit made obsolete, under the conditions in the card. This overrides the general rules above about preserving existing assertions and test expectations. Every other rule still applies."
+            )
+        } else {
+            message
+        };
         let message = if !c.env.is_empty() || !c.path_prepend.is_empty() {
             let mut ps_parts = Vec::new();
             let mut lines = Vec::new();

@@ -72,6 +72,7 @@ pub fn next<'a>(c: &Config, db: &'a Db, now: DateTime<Utc>) -> Option<&'a Item> 
     let polling = db.items.iter().any(|i| pending(c, i));
     db.items.iter().find(|i| {
         due(c, i, now)
+            && (crate::health::allows(db, i) || pending(c, i))
             && crate::wave::eligible(db,i)
             && (!polling || pending(c, i))
             && db.active_for(i.id()).is_none()

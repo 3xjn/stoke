@@ -21,6 +21,13 @@ pub(crate) fn run(command: &mut Command, cwd: &Path, timeout: Duration) -> Resul
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
+    // Timed Lune runs already have exclusive access. Only builds queue here.
+    let _slot = if command.get_program() == "cargo" {
+        command.env(crate::gate::HELD, "1");
+        Some(crate::gate::acquire(|_| {})?)
+    } else {
+        None
+    };
     let mut child = command
         .current_dir(cwd)
         .stdin(Stdio::null())

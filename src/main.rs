@@ -4,8 +4,10 @@ mod board;
 mod checkpoint;
 mod cleanup;
 mod engine;
+mod gate;
 mod git;
 mod game;
+mod health;
 mod lean;
 mod project;
 mod publish;
@@ -187,6 +189,8 @@ struct Db {
     scans: u64,
     #[serde(default)]
     recheck_next: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    main: Option<health::Health>,
 }
 impl Db {
     fn cooling_down(&self, now: DateTime<Utc>) -> bool {
@@ -661,6 +665,18 @@ impl Worker {
                             std::thread::sleep(Duration::from_secs(10));
                         }
                         std::thread::sleep(Duration::from_secs(2));
+                    }
+                });
+                scope.spawn(|| {
+                    while running() {
+                        if let Err(e) = health::poll(&c, &d) {
+                            eprintln!("{} branch check: {e:#}", Utc::now());
+                        }
+                        for _ in 0..30 {
+                            if running() {
+                                std::thread::sleep(Duration::from_secs(1));
+                            }
+                        }
                     }
                 });
                 while running() {

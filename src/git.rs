@@ -723,7 +723,7 @@ fn cargo_env(cmd: &mut Command, target_dir: &Path) {
     cmd.env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0");
     if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
-        cmd.env("CARGO_BUILD_JOBS", "4");
+        cmd.env("CARGO_BUILD_JOBS", crate::gate::JOBS);
     }
 }
 
@@ -740,12 +740,30 @@ pub(crate) fn test(dir: &Path, target_dir: &Path, policy: &Policy) -> Result<()>
     run_check(cmd, &format!("{} tests", policy.packages.join(", ")))
 }
 
+/// The check ran and failed, as opposed to a timeout or a missing tool.
+#[derive(Debug)]
+pub(crate) struct CheckFailed(String);
+impl std::fmt::Display for CheckFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for CheckFailed {}
+
 fn run_check(cmd: Command, label: &str) -> Result<()> {
     checked_output(cmd, label, None)
 }
 
 fn checked_output(mut cmd: Command, label: &str, expected: Option<&str>) -> Result<()> {
     let mut log = tempfile::tempfile()?;
+    // Queue before starting the clock, so waiting never counts as a slow test.
+    let _slot = crate::gate::acquire(|_| {}).context("waiting for a build slot")?;
+    cmd.env(crate::gate::HELD, "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::gate::FLAGS);
+    }
     let mut child = cmd
         .stdout(log.try_clone()?)
         .stderr(log.try_clone()?)
@@ -783,9 +801,14 @@ fn checked_output(mut cmd: Command, label: &str, expected: Option<&str>) -> Resu
             } else {
                 compact.as_str()
             };
-            bail!("{label} failed: {}", tail.trim());
+            return Err(CheckFailed(format!("{label} failed: {}", tail.trim())).into());
         }
         if start.elapsed() >= Duration::from_secs(600) {
+            // Cargo is a rustup shim. Killing only the shim leaves the real build running.
+            #[cfg(windows)]
+            let _ = command("taskkill.exe", Path::new("."))
+                .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                .output();
             let _ = child.kill();
             let _ = child.wait();
             bail!("{label} timed out after 10 minutes");
