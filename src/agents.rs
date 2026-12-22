@@ -640,7 +640,7 @@ pub fn discover(
     let choices = methods(available)?;
     let rules = selection_rules(available);
     let prompt = format!(
-        r#"Read only local project code, tests, documentation and history. Investigate the supplied blocked cards in one pass. Return at most one action per supported blocker, up to six total. Resolve as many independent blockers as the evidence supports. If none can progress, select at most one new investigation with concrete source evidence that advances the project goal. If the goal is empty, prioritize observable impact in actual programs. Do not rotate through methods or invent unrelated work.
+        r#"Read only local project code, tests, documentation and history. Investigate the supplied blocked cards in one pass. Return at most one action per supported blocker, up to six total. Resolve as many independent blockers as the evidence supports. If fewer than six blockers can progress, fill remaining slots (up to six total) with independent new investigations across disjoint files that have concrete source evidence and directly advance the project goal. If the goal is empty, prioritize observable impact in actual programs. Do not rotate through methods or invent unrelated work.
 Choose the check for the actual proposed task. {rules} These are verification options, not a list of tasks:
 {choices}
 Start with failed prerequisites and cards holding up other work. Only entries in blocked with a recovery_key are eligible. Copy that key exactly for retry or prepare. Treat each original title and evidence as the full requested outcome.

@@ -154,7 +154,13 @@ pub(crate) fn sweep_stale(
 }
 
 pub fn scout(c: &Config, d: &Shared) -> Result<()> {
-    if d.lock().unwrap().wave.is_some() {
+    let wave_active = d
+        .lock()
+        .unwrap()
+        .wave
+        .as_ref()
+        .is_some_and(|w| !w.is_done());
+    if wave_active {
         {
             let mut db = d.lock().unwrap();
             if sweep_stale(c, &mut db, None, Utc::now()) {
@@ -165,7 +171,16 @@ pub fn scout(c: &Config, d: &Shared) -> Result<()> {
     }
     let deferred = {
         let db = d.lock().unwrap();
-        db.next > Utc::now() || db.cooling_down(Utc::now())
+        let now = Utc::now();
+        let has_queued = next_job(&db, false, now).is_some();
+        // When workers are spare and nothing is queued, refill promptly instead of waiting c.minutes.
+        let need_refill = !has_queued && db.active.len() < c.workers;
+        if need_refill {
+            db.cooling_down(now)
+                || (db.next > now && (db.next - now) <= chrono::Duration::minutes(2))
+        } else {
+            db.next > now || db.cooling_down(now)
+        }
     };
     if deferred || Work::load(c)?.paused {
         return Ok(());
@@ -316,15 +331,26 @@ fn discover_with(
     let (prior, goal, offered) = {
         let mut db = d.lock().unwrap();
         let work = Work::load(c)?;
-        if work.paused
-            || db.scouting.is_some()
-            || db.next > Utc::now()
-            || c.state.join("drain").exists()
-        {
+        let now = Utc::now();
+        let has_queued = next_job(&db, false, now).is_some();
+        let refill_cooldown = !has_queued && db.active.len() < c.workers;
+        let waiting = if refill_cooldown {
+            // Allow immediate refill once a completed wave leaves db.next stale,
+            // while still honoring a short cooldown set by a recent refill scan.
+            db.next > now && (db.next - now) <= chrono::Duration::minutes(2)
+        } else {
+            db.next > now
+        };
+        if work.paused || db.scouting.is_some() || waiting || c.state.join("drain").exists() {
             return Ok(());
         }
         // Reserve the next time before calling a provider. A restart won't repeat this scan.
-        db.next = Utc::now() + chrono::Duration::minutes(c.minutes);
+        let interval = if refill_cooldown {
+            c.minutes.min(2)
+        } else {
+            c.minutes
+        };
+        db.next = now + chrono::Duration::minutes(interval);
         db.scans += 1;
         db.discovery_error.clear();
         c.save(&db)?;

@@ -50,6 +50,12 @@ pub struct State {
     next: DateTime<Utc>,
 }
 
+impl State {
+    pub fn is_done(&self) -> bool {
+        self.index >= self.plan.milestones.len()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proposal {
