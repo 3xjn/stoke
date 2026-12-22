@@ -112,7 +112,17 @@ fn record(c: &Config, db: &mut Db, tip: &str, status: Status, failure: String) {
     });
 }
 
+fn repair_focus(c: &Config) -> &str {
+    for candidate in ["project", "feature", "validation"] {
+        if c.available.iter().any(|f| f == candidate) {
+            return candidate;
+        }
+    }
+    "project"
+}
+
 fn repair(c: &Config, db: &mut Db, tip: &str, failure: &str) {
+    let focus = repair_focus(c);
     let evidence = format!(
         "The branch {} at {tip} fails its own checks, so all other work is on hold. Make the full project checks pass. If a recent commit broke the product code, fix the code. If it intentionally changed behavior and an existing assertion still pins the old behavior, correct only that assertion, cite the commit that changed it and why the new value is right, and keep equivalent coverage. Never delete, skip or weaken a test. The failing check is the regression coverage, so no new test is required.\nFailure:\n{failure}",
         c.branch
@@ -124,9 +134,25 @@ fn repair(c: &Config, db: &mut Db, tip: &str, failure: &str) {
         let active = db.active_for(db.items[idx].id()).is_some();
         let i = &mut db.items[idx];
         let rounds = i.order["repairRounds"].as_u64().unwrap_or(0);
+        if !active && !c.available.iter().any(|f| f == &i.focus) {
+            i.focus = focus.into();
+            if focus == "feature" && i.acceptance.is_empty() {
+                i.acceptance = vec![
+                    "Make the full project checks pass without deleting, skipping, or weakening existing tests."
+                        .into(),
+                ];
+            }
+            i.revision += 1;
+        }
         if i.stage == Stage::Blocked && !active && rounds < REPAIR_ROUNDS {
             retry(i);
-            i.focus = "project".into();
+            i.focus = focus.into();
+            if focus == "feature" && i.acceptance.is_empty() {
+                i.acceptance = vec![
+                    "Make the full project checks pass without deleting, skipping, or weakening existing tests."
+                        .into(),
+                ];
+            }
             i.evidence = evidence;
             i.order["repairRounds"] = (rounds + 1).into();
         }
@@ -135,7 +161,13 @@ fn repair(c: &Config, db: &mut Db, tip: &str, failure: &str) {
     let id = format!("main-red-{}", &nonce()[..12]);
     let title = format!("Fix the failing checks on {}", c.branch);
     let mut i = Item::new(&id, &title, evidence);
-    i.focus = "project".into();
+    i.focus = focus.into();
+    if focus == "feature" {
+        i.acceptance = vec![
+            "Make the full project checks pass without deleting, skipping, or weakening existing tests."
+                .into(),
+        ];
+    }
     i.publish_to = c.auto_pr.clone();
     i.order["mainRepair"] = true.into();
     i.order["priority"] = true.into();
@@ -267,5 +299,23 @@ mod tests {
             assert_eq!(queued, round <= REPAIR_ROUNDS);
             db.items[0].block_scope("gave up");
         }
+    }
+
+    #[test]
+    fn repair_falls_back_to_available_policy_and_heals_stale_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config(dir.path());
+        c.available = vec!["validation".into(), "feature".into()];
+        let mut db = Db::default();
+        record(&c, &mut db, "bad", Status::Red, "boom".into());
+        assert_eq!(db.items[0].focus, "feature");
+        assert!(!db.items[0].acceptance.is_empty());
+
+        // Existing queued repair saved with an unavailable focus self-heals.
+        db.items[0].focus = "project".into();
+        db.items[0].acceptance.clear();
+        record(&c, &mut db, "bad", Status::Red, "boom".into());
+        assert_eq!(db.items[0].focus, "feature");
+        assert!(!db.items[0].acceptance.is_empty());
     }
 }

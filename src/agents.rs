@@ -13,7 +13,7 @@ use std::{
 pub const GEMINI: &str = "gemini-helium-high";
 pub const SONNET: &str = "claude-sonnet-5-5";
 pub const CLAUDE: &str = "claude-opus-5-5";
-const MAX_REPLY: u64 = 16 * 1024;
+const MAX_REPLY: u64 = 64 * 1024;
 
 /// Retrying the same task cannot make a different deliverable satisfy its scope.
 #[derive(Debug)]
@@ -599,12 +599,19 @@ fn scan_actions(reply: Value, available: &[String]) -> Result<Vec<Value>> {
     let mut decisions = Vec::new();
     for task in tasks {
         if let Some(action) = discovery(task.clone(), available)? {
-            ensure!(
-                !decisions
-                    .iter()
-                    .any(|v: &Value| v["recovery_key"] == action["recovery_key"]),
-                "Duplicate discovery action"
-            );
+            let key = action["recovery_key"].as_str().unwrap_or("");
+            let title = action["title"].as_str().unwrap_or("").trim();
+            let dup = decisions.iter().any(|v: &Value| {
+                if !key.is_empty() {
+                    v["recovery_key"] == action["recovery_key"]
+                } else {
+                    v["recovery_key"] == ""
+                        && v["title"]
+                            .as_str()
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case(title))
+                }
+            });
+            ensure!(!dup, "Duplicate discovery action");
             decisions.push(action);
         }
     }
@@ -1638,6 +1645,17 @@ mod tests {
             2
         );
         assert!(scan_actions(json!({"tasks":[retry,retry]}), &available).is_err());
+        let new_a = json!({"found":true,"title":"First new gap","check":"feature",
+            "action":"new","recovery_key":"","evidence":"Missing helper in src/a.rs."});
+        let new_b = json!({"found":true,"title":"Second new gap","check":"feature",
+            "action":"new","recovery_key":"","evidence":"Missing helper in src/b.rs."});
+        assert_eq!(
+            scan_actions(json!({"tasks":[new_a.clone(), new_b]}), &available)?.len(),
+            2
+        );
+        let mut new_a_dup = new_a.clone();
+        new_a_dup["title"] = " first new gap ".into();
+        assert!(scan_actions(json!({"tasks":[new_a, new_a_dup]}), &available).is_err());
         assert!(scan_actions(json!({"tasks":[]}), &available)?.is_empty());
         Ok(())
     }
