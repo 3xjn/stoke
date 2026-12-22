@@ -88,8 +88,8 @@ fn live_actor<'a>(stage: &str, model: &'a str) -> &'a str {
         return model;
     }
     match stage {
-        "review" => agents::CLAUDE,
-        "planning" => agents::SONNET,
+        "review" => agents::GEMINI,
+        "planning" => agents::GEMINI,
         "publishing" | "merge" | "merging" => "GitHub",
         _ => "Stoke",
     }

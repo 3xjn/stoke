@@ -328,11 +328,7 @@ fn discover_with(
         db.scans += 1;
         db.discovery_error.clear();
         c.save(&db)?;
-        db.scouting = Some(activity(if c.gemini_discovery {
-            agents::GEMINI
-        } else {
-            agents::SONNET
-        }));
+        db.scouting = Some(activity(agents::GEMINI));
         let prior = db
             .items
             .iter()
@@ -362,14 +358,7 @@ fn discover_with(
         let work = Work::load(c)?;
         Ok(!work.paused && work.goal == goal && !c.state.join("drain").try_exists()?)
     };
-    let result = match scan(&prior, &offered, &goal, c.gemini_discovery) {
-        Err(e) if c.gemini_discovery && current().unwrap_or(false) => {
-            eprintln!("Gemini discovery unavailable: {e}. Trying Sonnet.");
-            d.lock().unwrap().scouting = Some(activity(agents::SONNET));
-            scan(&prior, &offered, &goal, false)
-        }
-        v => v,
-    };
+    let result = scan(&prior, &offered, &goal, true);
     let mut db = d.lock().unwrap();
     db.scouting = None;
     if !current()? {
@@ -438,7 +427,7 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
             item.id(),
             item.title(),
             "selecting checks",
-            agents::SONNET,
+            agents::GEMINI,
         )?;
         let dir = git::checkout(repo, base)?;
         let can_split = item.order["splitFrom"].is_null() && !item.order["wave"].is_object();
@@ -489,7 +478,7 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
                 item.id(),
                 item.title(),
                 "selecting checks",
-                agents::SONNET,
+                agents::GEMINI,
             )?;
             let dir = git::checkout(repo, base)?;
             item.acceptance =
@@ -499,7 +488,7 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
                 item.attempts = 0;
                 item.failure.clear();
             }
-            agents::SONNET
+            agents::GEMINI
         };
         item.report("acceptance", planner, &item.acceptance.join("\n"));
     }
@@ -665,7 +654,7 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
         item.order["measurement"] = json!(measurement);
         item.report("verification", "Stoke", &measurement);
     }
-    progress(c, d, item.id(), item.title(), "review", agents::CLAUDE)?;
+    progress(c, d, item.id(), item.title(), "review", agents::GEMINI)?;
     let dir = git::checkout(repo, base)?;
     if item.order["adoptedCommits"].is_array() {
         let evidence = agents::assess_adoption(dir.path(), item, &measurement)?;

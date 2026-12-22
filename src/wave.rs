@@ -867,7 +867,7 @@ fn integrate(db: &mut Db, base: &str, checks: &str, v: &V) -> Result<()> {
     let stored_evidence = truncate_problem(evidence, 4000);
     let s = db.wave.as_mut().unwrap();
     s.receipts.push(json!({
-        "milestone":s.index,"base":base,"checks":checks,"reviewer":agents::CLAUDE,
+        "milestone":s.index,"base":base,"checks":checks,"reviewer":agents::GEMINI,
         "evidence":stored_evidence,"cards":s.cards,"existing":s.plan.milestones[s.index].existing,
         "calls":s.calls
     }));
@@ -1018,7 +1018,7 @@ pub fn poll(c: &Config, d: &Shared) -> Result<()> {
             Job::Plan(failed) => {
                 set_wave_activity(
                     "planning",
-                    agents::SONNET,
+                    agents::GEMINI,
                     if failed.is_some() {
                         format!("Replanning milestone {milestone_num}")
                     } else {
@@ -1035,7 +1035,7 @@ pub fn poll(c: &Config, d: &Shared) -> Result<()> {
                     dir.path(),
                     &prompt,
                     json!({"assessment":"20-4000 characters","hard":false,"amend_scope":["optional relative path string"],"amend_tests":["optional replacement test string"],"retire_cards":["optional card id string"],"cards":[{"key":"slug","title":"deliverable","scope":["path"],"after":[],"tests":["test"]}]}),
-                    agents::SONNET,
+                    agents::GEMINI,
                 )?
             }
             Job::Integrate => {
@@ -1070,7 +1070,7 @@ pub fn poll(c: &Config, d: &Shared) -> Result<()> {
                 )?;
                 set_wave_activity(
                     "review",
-                    agents::CLAUDE,
+                    agents::GEMINI,
                     format!("Auditing milestone {milestone_num}"),
                 );
                 let prompt = format!(
@@ -1080,7 +1080,7 @@ pub fn poll(c: &Config, d: &Shared) -> Result<()> {
                     dir.path(),
                     &prompt,
                     json!({"base":base,"passed":"boolean","evidence":"30-2000 characters"}),
-                    agents::CLAUDE,
+                    agents::GEMINI,
                 )?
             }
         };
@@ -1312,7 +1312,7 @@ mod tests {
             let db = c.read()?;
             assert!(matches!(job(&db), Some(Job::Plan(None))));
             assert!(queue(&db).is_empty());
-            assert_eq!(db.wave.unwrap().receipts[0]["reviewer"], agents::CLAUDE);
+            assert_eq!(db.wave.unwrap().receipts[0]["reviewer"], agents::GEMINI);
         }
         Ok(())
     }

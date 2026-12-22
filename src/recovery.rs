@@ -701,14 +701,7 @@ mod tests {
                 break;
             }
             assert_eq!(i.order["reviewRepair"]["mode"], mode);
-            assert_eq!(
-                t3::assignment_model(&c, i).1,
-                if mode == "escalate" {
-                    agents::SONNET
-                } else {
-                    "gemini-helium"
-                }
-            );
+            assert_eq!(t3::assignment_model(&c, i).1, "gemini-helium");
         }
         Ok(())
     }

@@ -83,7 +83,7 @@ pub fn assignment_model(c: &Config, item: &Item) -> (&'static str, &'static str)
     if item.pending.is_some()
         || (item.order["roadmap"].is_object() && item.order["reviewRepair"]["mode"] == "escalate")
     {
-        return ("claudeAgent", agents::SONNET);
+        return ("antigravity", "gemini-helium");
     }
     c.execution_model()
 }
@@ -396,6 +396,9 @@ pub fn execute(
         } else {
             message
         };
+        let message = format!(
+            "{message}\n\nQuality bar before finishing (also checked in independent review):\n- Wired caller: if you add a runtime helper, module, or optimization meant to improve real execution, wire a real production caller to it (do not leave dead code that only passes isolated unit tests unless explicitly requested as a standalone library).\n- Sibling paths: when fixing a bug or hardware/codegen mismatch, check obvious sibling paths in the files you touch (cross-block vs same-block, constant vs dynamic address, alternate instruction variants, partial slice lengths) so the same bug does not survive right next door."
+        );
         let turn = match launch(c, item, base, &title, message, schema, worker_slot) {
             Err(e) if e.is::<agents::RateLimited>() && item.reconciling.is_none() => {
                 item.order["preQuotaFeedback"] = json!(item.failure);
