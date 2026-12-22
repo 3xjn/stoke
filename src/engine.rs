@@ -441,13 +441,15 @@ fn investigate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<()
             agents::SONNET,
         )?;
         let dir = git::checkout(repo, base)?;
-        item.focus = agents::classify(
+        let can_split = item.order["splitFrom"].is_null() && !item.order["wave"].is_object();
+        item.focus = agents::classify_with_split(
             dir.path(),
             &c.available,
             &goal,
             item.title(),
             &item.evidence,
             item.feedback(),
+            can_split,
         )?;
     }
     let mut policy = c.policy_for(item)?;
@@ -738,6 +740,20 @@ fn evaluate(c: &Config, d: &Shared, item: &mut Item, base: &str) -> Result<bool>
         } else if item.order["adoptedCommits"].is_array() && !applying {
             // A failed adoption retains the exact selection for recheck or amendment.
             item.stage = Stage::Blocked;
+        } else if let Some(split) = err.downcast_ref::<agents::SplitCard>()
+            && !applying
+            && item.reconciling.is_none()
+            && item.patch.is_empty()
+        {
+            let parts: Vec<V> = split
+                .parts
+                .iter()
+                .map(|p| json!({"check": p.check, "title": p.title, "evidence": p.evidence}))
+                .collect();
+            item.block_scope(&msg);
+            item.order["pendingSplit"] = true.into();
+            item.order["splitParts"] = V::Array(parts);
+            item.order["splitReason"] = json!(split.reason);
         } else if err.is::<agents::CoverageGap>() && !applying && item.reconciling.is_none() {
             let eligible = matches!(item.focus.as_str(), "performance" | "auto");
             item.block_scope(&msg);

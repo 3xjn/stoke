@@ -192,6 +192,93 @@ fn enqueue(
     Ok(json!({"project":cfg.repository,"id":id,"title":title,"duplicate":duplicate}))
 }
 
+fn schedule_splits(c: &Config, db: &mut Db) -> bool {
+    let mut queued = Vec::new();
+    for (idx, parent) in db.items.iter().enumerate() {
+        if parent.stage != Stage::Blocked
+            || parent.order["pendingSplit"] != true
+            || parent.order["splitQueued"] == true
+            || db.active_for(parent.id()).is_some()
+            || !parent.patch.is_empty()
+            || parent.pending.is_some()
+            || parent.publication.is_some()
+            || parent.reconciling.is_some()
+        {
+            continue;
+        }
+        let Some(parts) = parent.order["splitParts"].as_array() else {
+            continue;
+        };
+        if !(2..=4).contains(&parts.len()) {
+            continue;
+        }
+        let link = json!({"id": parent.id(), "revision": parent.revision});
+        let mut children = Vec::with_capacity(parts.len());
+        let mut valid = true;
+        for (i, part) in parts.iter().enumerate() {
+            let (Some(check), Some(title), Some(evidence)) = (
+                part["check"].as_str(),
+                part["title"].as_str(),
+                part["evidence"].as_str(),
+            ) else {
+                valid = false;
+                break;
+            };
+            if !c.available.iter().any(|k| k == check) {
+                valid = false;
+                break;
+            }
+            let id = format!("split-{}-{}", &digest(parent.id())[..12], i + 1);
+            if db.items.iter().any(|existing| existing.id() == id) {
+                valid = false;
+                break;
+            }
+            let mut child = Item::new(&id, title, evidence.to_owned());
+            child.focus = check.to_owned();
+            child.publish_to = c.auto_pr.clone();
+            child.order["splitFrom"] = link.clone();
+            child.order["report"] = json!({
+                "id": id,
+                "focus": check,
+                "title": title,
+                "evidence": evidence,
+                "files": [],
+                "created_at": parent.order["at"],
+            });
+            children.push(child);
+        }
+        if valid {
+            queued.push((idx, children));
+        }
+    }
+    let changed = !queued.is_empty();
+    for (idx, children) in queued {
+        let summary_titles: Vec<String> = children
+            .iter()
+            .map(|ch| format!("{} ({})", ch.title(), ch.id()))
+            .collect();
+        let parent = &mut db.items[idx];
+        parent.order["splitQueued"] = true.into();
+        if let Some(fields) = parent.order.as_object_mut() {
+            fields.remove("pendingSplit");
+            fields.remove("scopeBlocked");
+        }
+        parent.stage = Stage::Archived;
+        parent.failure.clear();
+        parent.report(
+            "split",
+            "Stoke",
+            &format!(
+                "Automatically split into {} single-purpose cards: {}",
+                children.len(),
+                summary_titles.join("; ")
+            ),
+        );
+        db.items.extend(children);
+    }
+    changed
+}
+
 // Run after collecting user reports so an explicitly linked prerequisite wins.
 fn schedule_benchmarks(c: &Config, db: &mut Db) -> bool {
     if !["performance", "feature"]
@@ -370,6 +457,7 @@ pub fn collect(cfg: &Config, db: &mut Db) -> Result<bool> {
     changed |= adopt::collect(cfg, db)?;
     changed |= resume_unblocked(db);
     changed |= recovery::schedule(cfg, db);
+    changed |= schedule_splits(cfg, db);
     changed |= schedule_benchmarks(cfg, db);
     Ok(changed)
 }
@@ -444,6 +532,46 @@ mod tests {
         assert_eq!(db.items.len(), 5);
         assert_eq!(db.items[4].order["report"]["unblocks"]["id"], "one");
         assert!(!schedule_benchmarks(&cfg, &mut db));
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_splits_queues_children_and_archives_parent_once() -> Result<()> {
+        let cfg: Config = serde_json::from_value(json!({
+            "name":"test","repository":"demo","repo":".","branch":"main",
+            "state":".","minutes":30,"port":4021,"available":["project","feature"],
+            "auto_pr":"3xjn/ps2lift"
+        }))?;
+        let mut parent = Item::new("report-multi", "Two changes", "Combined task".into());
+        parent.block_scope("Combines a new flag and a graph change.");
+        parent.order["pendingSplit"] = true.into();
+        parent.order["splitParts"] = json!([
+            {
+                "check": "feature",
+                "title": "Add --seed-ptrs option",
+                "evidence": "Add opt-in --seed-ptrs flag to src/bin/ee.rs and ee_graph.rs."
+            },
+            {
+                "check": "project",
+                "title": "Handle non-ra jr switch tables",
+                "evidence": "Support GCC/SN-Systems jump tables in src/ee_graph.rs."
+            }
+        ]);
+        let mut db = Db {
+            items: vec![parent],
+            ..Default::default()
+        };
+        assert!(schedule_splits(&cfg, &mut db));
+        assert_eq!(db.items.len(), 3);
+        assert_eq!(db.items[0].stage, Stage::Archived);
+        assert_eq!(db.items[0].order["splitQueued"], true);
+        assert!(db.items[0].order["scopeBlocked"].is_null());
+        assert_eq!(db.items[1].focus, "feature");
+        assert_eq!(db.items[2].focus, "project");
+        assert_eq!(db.items[1].order["splitFrom"]["id"], "report-multi");
+        assert_eq!(db.items[2].order["splitFrom"]["id"], "report-multi");
+        assert_eq!(db.items[1].publish_to.as_deref(), Some("3xjn/ps2lift"));
+        assert!(!schedule_splits(&cfg, &mut db));
         Ok(())
     }
 
