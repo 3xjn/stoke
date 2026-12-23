@@ -915,7 +915,7 @@ pub fn tick(c: &Config, d: &Shared) -> Result<Option<(Item, String)>> {
                 } else if c.auto_merge
                     && i.stage == Stage::Ready
                     && i.scope_verified()
-                    && i.publication.is_some()
+                    && i.publication.as_ref().is_some_and(|p| !p.has_pull())
                     && let Ok(policy) = c.policy_for(i)
                     && let Some(new_tree) = git::disjoint_rebase(
                         &c.repo,

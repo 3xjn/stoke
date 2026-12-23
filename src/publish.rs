@@ -26,6 +26,9 @@ impl Approval {
         self.base = base;
         self.tree = tree;
     }
+    pub fn has_pull(&self) -> bool {
+        self.pull.is_some()
+    }
 }
 
 pub fn approve(c: &Config, i: &mut Item, tree: String) {
@@ -66,7 +69,7 @@ pub fn pending(c: &Config, i: &Item) -> bool {
         && i.scope_verified()
         && i.publication
             .as_ref()
-            .is_some_and(|a| a.pull.is_some() && a.attempts < 3)
+            .is_some_and(|a| a.pull.is_some() && a.base == i.base && a.attempts < 3)
 }
 
 pub fn settling(c: &Config, i: &Item) -> bool {
@@ -679,6 +682,34 @@ mod tests {
         assert!(link("example/demo", "main", &pr, Some("other")).is_err());
         assert!(link("example/fork", "main", &pr, None).is_err());
         assert!(link("example/demo", "stable", &pr, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_pull_base_never_deadlocks_sibling_publish() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = fixture(tmp.path())?;
+        c.auto_merge = true;
+        let mut stale = Item::new("stale", "stale", "ev".into());
+        stale.stage = Stage::Ready;
+        stale.base = "new_base".into();
+        stale.publish_to = c.auto_pr.clone();
+        stale.reviewed_scope = stale.scope_key();
+        approve(&c, &mut stale, "tree1".into());
+        let p = stale.publication.as_mut().unwrap();
+        p.base = "old_base".into();
+        p.pull = Some(Pull { number: 1, head: "abc".into() });
+        assert!(!pending(&c, &stale));
+        assert!(!due(&c, &stale, Utc::now()));
+
+        let mut good = Item::new("good", "good", "ev".into());
+        good.stage = Stage::Ready;
+        good.base = "new_base".into();
+        good.publish_to = c.auto_pr.clone();
+        good.reviewed_scope = good.scope_key();
+        approve(&c, &mut good, "tree2".into());
+        let db = Db { items: vec![stale, good], ..Default::default() };
+        assert_eq!(next(&c, &db, Utc::now()).map(Item::id), Some("good"));
         Ok(())
     }
 
