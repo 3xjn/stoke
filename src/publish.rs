@@ -588,6 +588,7 @@ mod tests {
             auto_pr: Some("example/demo".into()),
             auto_merge: false,
             game_benchmark: None,
+            local_probe: None,
             helium_execution: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),

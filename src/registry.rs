@@ -147,6 +147,7 @@ impl Hub {
             auto_pr: None,
             auto_merge: false,
             game_benchmark: None,
+            local_probe: None,
             helium_execution: false,
             gemini_discovery: self.gemini,
             t3_bridge: self.bridge.clone(),

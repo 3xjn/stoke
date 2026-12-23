@@ -618,6 +618,54 @@ fn scan_actions(reply: Value, available: &[String]) -> Result<Vec<Value>> {
     Ok(decisions)
 }
 
+pub fn sanitize_probe(
+    dir: &Path,
+    goal: &str,
+    stage: &str,
+    summary: &str,
+    evidence: &str,
+    available: &[String],
+) -> Result<Option<Value>> {
+    let mut allowed = available.to_vec();
+    allowed.retain(|k| k != "lean");
+    if allowed.is_empty() {
+        return Ok(None);
+    }
+    let choices = methods(&allowed)?;
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["found", "title", "evidence", "check"],
+        "properties": {
+            "found": { "type": "boolean" },
+            "title": { "type": "string" },
+            "evidence": { "type": "string" },
+            "check": { "type": "string", "enum": allowed }
+        }
+    });
+    let data = json!({
+        "project_goal": goal,
+        "probe_stage": stage,
+        "probe_summary": summary,
+        "private_trace": evidence
+    });
+    let prompt = format!(
+        "Read only local files in this public repository checkout. A private local verification probe just failed against this branch. Translate the single most concrete root-cause failure into ONE generic, self-contained engineering card for this public repository.\n\nSTRICT PRIVACY RULES:\n- NEVER mention any private/commercial product or game names, disc/ROM/ISO/archive/place filenames, absolute filesystem paths, user names, or proprietary strings from the trace.\n- Cite only generic behavior and public files/symbols verified inside this checkout, plus a synthetic unit/integration test plan.\n- If the failure is purely missing local harness wiring outside this repository (no public repo bug or missing capability), return found=false.\n\nChoose check from:\n{choices}\n\nData: {data}"
+    );
+    let reply = gemini_request(dir, &prompt, schema, true, 300, "Gemini probe")?;
+    if reply["found"] != true {
+        return Ok(None);
+    }
+    let check = choose(&reply, &allowed)?;
+    let title = field(&reply, "title", 140)?;
+    let pub_ev = field(&reply, "evidence", 2000)?;
+    Ok(Some(json!({
+        "title": title,
+        "evidence": pub_ev,
+        "check": check
+    })))
+}
+
 pub fn discover(
     dir: &Path,
     prior: &str,

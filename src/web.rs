@@ -145,7 +145,7 @@ pub fn activity(c: &Config, db: &Db) -> V {
                 && board::waiting_for(db, i).is_empty()
         })
         .count();
-    let mut v = json!({"main":db.main,"engine":"stoke","version":env!("CARGO_PKG_VERSION"),"state":state,"updated":Utc::now(),"workers":c.workers,"active":active,"queued":queued,
+    let mut v = json!({"main":db.main,"probe":db.probe,"engine":"stoke","version":env!("CARGO_PKG_VERSION"),"state":state,"updated":Utc::now(),"workers":c.workers,"active":active,"queued":queued,
     "pending":pending,
     "discovery":{"minutes":c.minutes,"next":db.next},"scans":db.scans});
     if let Some(roadmap) = wave::summary(db) {
@@ -1092,6 +1092,7 @@ mod tests {
             auto_pr: None,
             auto_merge: false,
             game_benchmark: None,
+            local_probe: None,
             helium_execution: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),
@@ -1147,6 +1148,7 @@ mod tests {
             auto_pr: None,
             auto_merge: false,
             game_benchmark: None,
+            local_probe: None,
             helium_execution: false,
             gemini_discovery: false,
             t3_bridge: PathBuf::new(),

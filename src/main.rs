@@ -9,6 +9,7 @@ mod git;
 mod game;
 mod health;
 mod lean;
+mod probe;
 mod project;
 mod publish;
 mod reconcile;
@@ -116,6 +117,8 @@ struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     game_benchmark: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_probe: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_pr: Option<String>,
     #[serde(default)]
     auto_merge: bool,
@@ -191,6 +194,8 @@ struct Db {
     recheck_next: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     main: Option<health::Health>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probe: Option<probe::State>,
 }
 impl Db {
     fn cooling_down(&self, now: DateTime<Utc>) -> bool {
@@ -671,6 +676,9 @@ impl Worker {
                     while running() {
                         if let Err(e) = health::poll(&c, &d) {
                             eprintln!("{} branch check: {e:#}", Utc::now());
+                        }
+                        if let Err(e) = probe::poll(&c, &d) {
+                            eprintln!("{} local probe: {e:#}", Utc::now());
                         }
                         for _ in 0..30 {
                             if running() {
