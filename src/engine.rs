@@ -153,6 +153,15 @@ pub(crate) fn sweep_stale(
     true
 }
 
+const DISCOVERY_BACKLOG_CAP: usize = 20;
+
+fn open_backlog(db: &Db) -> usize {
+    db.items
+        .iter()
+        .filter(|i| matches!(i.stage, Stage::Queued | Stage::Checking | Stage::Ready))
+        .count()
+}
+
 pub fn scout(c: &Config, d: &Shared) -> Result<()> {
     let wave_active = d
         .lock()
@@ -172,10 +181,13 @@ pub fn scout(c: &Config, d: &Shared) -> Result<()> {
     let deferred = {
         let db = d.lock().unwrap();
         let now = Utc::now();
+        let backlog = open_backlog(&db);
         let has_queued = next_job(&db, false, now).is_some();
         // When workers are spare and nothing is queued, refill promptly instead of waiting c.minutes.
         let need_refill = !has_queued && db.active.len() < c.workers;
-        if need_refill {
+        if backlog >= DISCOVERY_BACKLOG_CAP {
+            true
+        } else if need_refill {
             db.cooling_down(now)
                 || (db.next > now && (db.next - now) <= chrono::Duration::minutes(2))
         } else {
@@ -335,7 +347,9 @@ fn discover_with(
         let now = Utc::now();
         let has_queued = next_job(&db, false, now).is_some();
         let refill_cooldown = !has_queued && db.active.len() < c.workers;
-        let waiting = if refill_cooldown {
+        let waiting = if open_backlog(&db) >= DISCOVERY_BACKLOG_CAP {
+            true
+        } else if refill_cooldown {
             // Allow immediate refill once a completed wave leaves db.next stale,
             // while still honoring a short cooldown set by a recent refill scan.
             db.next > now && (db.next - now) <= chrono::Duration::minutes(2)
@@ -1454,6 +1468,25 @@ mod tests {
         db.observe_handoff(false, now);
         assert_eq!(queue(&db, false, now).len(), 3);
         Ok(())
+    }
+
+    #[test]
+    fn open_backlog_counts_only_live_pipeline_stages() {
+        let mut db = Db::default();
+        for _ in 0..10 {
+            let mut q = Item::new("q", "q", "e".into());
+            q.stage = Stage::Queued;
+            db.items.push(q);
+            let mut c = Item::new("c", "c", "e".into());
+            c.stage = Stage::Checking;
+            db.items.push(c);
+        }
+        for stage in [Stage::Applied, Stage::Blocked, Stage::Archived, Stage::Clear] {
+            let mut done = Item::new("d", "d", "e".into());
+            done.stage = stage;
+            db.items.push(done);
+        }
+        assert_eq!(open_backlog(&db), DISCOVERY_BACKLOG_CAP);
     }
 
     #[test]
