@@ -21,6 +21,13 @@ pub struct Approval {
     game_gate: Option<PathBuf>,
 }
 
+impl Approval {
+    pub fn rebase(&mut self, base: String, tree: String) {
+        self.base = base;
+        self.tree = tree;
+    }
+}
+
 pub fn approve(c: &Config, i: &mut Item, tree: String) {
     if i.publish_to.is_none()
         || i.publish_to != c.auto_pr

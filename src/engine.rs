@@ -912,6 +912,32 @@ pub fn tick(c: &Config, d: &Shared) -> Result<Option<(Item, String)>> {
                 if let Some(commit) = git::landed(&c.repo, &base, &i.source)? {
                     i.commit = commit;
                     i.stage = Stage::Applied;
+                } else if c.auto_merge
+                    && i.stage == Stage::Ready
+                    && i.scope_verified()
+                    && i.publication.is_some()
+                    && let Ok(policy) = c.policy_for(i)
+                    && let Some(new_tree) = git::disjoint_rebase(
+                        &c.repo,
+                        i.approved_base(),
+                        &base,
+                        &i.patch,
+                        &i.files,
+                        &policy,
+                    )
+                    .ok()
+                    .flatten()
+                {
+                    i.base = base.clone();
+                    i.reviewed_scope = i.scope_key();
+                    if let Some(approval) = i.publication.as_mut() {
+                        approval.rebase(base.clone(), new_tree);
+                    }
+                    i.report(
+                        "recheck",
+                        "Stoke",
+                        "Kept approval after disjoint changes on main; full checks run on main after merge.",
+                    );
                 } else {
                     i.resolution = None;
                     i.publication = None;

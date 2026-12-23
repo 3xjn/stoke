@@ -1103,6 +1103,56 @@ pub fn apply(
     Ok(commit.to_owned())
 }
 
+pub(crate) fn is_shared_infra(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    low.ends_with("cargo.toml")
+        || low.ends_with("cargo.lock")
+        || low.ends_with("build.rs")
+        || low == ".stoke.json"
+        || low.starts_with("hle/")
+}
+
+/// Fast-forward an approved patch onto a moved base when every commit between
+/// `old_base` and `new_base` only touched files disjoint from `expected_files`
+/// (and neither side touched shared build/manifest infrastructure).
+pub(crate) fn disjoint_rebase(
+    repo: &Path,
+    old_base: &str,
+    new_base: &str,
+    patch: &str,
+    expected_files: &[String],
+    policy: &Policy,
+) -> Result<Option<String>> {
+    if expected_files.is_empty() || expected_files.iter().any(|p| is_shared_infra(p)) {
+        return Ok(None);
+    }
+    let changed = git(repo, &["diff", "--name-only", old_base, new_base])?;
+    let moved: Vec<&str> = changed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if moved.is_empty()
+        || moved.iter().any(|p| {
+            is_shared_infra(p)
+                || expected_files
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(p))
+        })
+    {
+        return Ok(None);
+    }
+    let work = checkout(repo, new_base)?;
+    if run(work.path(), None, &["apply", "--index", "-"], patch).is_err() {
+        return Ok(None);
+    }
+    let tree = git(work.path(), &["write-tree"])?.trim().to_owned();
+    if files(work.path(), new_base, &tree, policy)? != expected_files {
+        return Ok(None);
+    }
+    Ok(Some(tree))
+}
+
 pub fn landed(repo: &Path, base: &str, source: &str) -> Result<Option<String>> {
     ensure!(
         !source.is_empty()
@@ -1475,6 +1525,42 @@ mod tests {
         let (_, evidence) = verify_work()?;
         assert!(evidence.contains("unittest discover"));
         assert!(!evidence.contains("cargo test"));
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_rebase_fast_forwards_only_unrelated_clean_patches() -> Result<()> {
+        let target = repository()?;
+        let repo = target.path();
+        fs::write(repo.join("a.rs"), "fn a() -> u8 { 1 }\n")?;
+        fs::write(repo.join("b.rs"), "fn b() -> u8 { 1 }\n")?;
+        git(repo, &["add", "."])?;
+        git(repo, &["commit", "-m", "base"])?;
+        let old_base = head(repo, "main")?;
+        let policy = Policy::new("project")?;
+
+        // Build patch touching only a.rs against old_base.
+        let work = checkout(repo, &old_base)?;
+        fs::write(work.path().join("a.rs"), "fn a() -> u8 { 2 }\n")?;
+        let (patch, files) = diff(work.path(), &old_base, &policy)?;
+
+        // Advance main on disjoint b.rs -> fast-forward succeeds.
+        fs::write(repo.join("b.rs"), "fn b() -> u8 { 2 }\n")?;
+        git(repo, &["add", "b.rs"])?;
+        git(repo, &["commit", "-m", "disjoint"])?;
+        let disjoint_base = head(repo, "main")?;
+        assert!(
+            disjoint_rebase(repo, &old_base, &disjoint_base, &patch, &files, &policy)?.is_some()
+        );
+
+        // Advance main touching a.rs -> overlap forces full recheck.
+        fs::write(repo.join("a.rs"), "fn a() -> u8 { 9 }\n")?;
+        git(repo, &["add", "a.rs"])?;
+        git(repo, &["commit", "-m", "overlap"])?;
+        let overlap_base = head(repo, "main")?;
+        assert!(
+            disjoint_rebase(repo, &old_base, &overlap_base, &patch, &files, &policy)?.is_none()
+        );
         Ok(())
     }
 
