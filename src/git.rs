@@ -576,10 +576,11 @@ pub(crate) fn files(dir: &Path, base: &str, tree: &str, policy: &Policy) -> Resu
             || (policy.focus == "feature"
                 && feature_addition(path)
                 && (is_generator(path)
-                    || !policy
+                    || (!policy
                         .wave_scope
                         .iter()
-                        .any(|p| p.eq_ignore_ascii_case(path))))
+                        .any(|p| p.eq_ignore_ascii_case(path))
+                        && !is_contradicted_placeholder_test(dir, base, path))))
         {
             ensure!(
                 meta[4] == "A",
@@ -600,6 +601,27 @@ pub(crate) fn is_generator(path: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         })
+}
+
+/// Allow feature cards to replace contradicted "unsupported/unimplemented"
+/// placeholder assertions in ordinary existing Rust integration tests while
+/// keeping pgo.rs, benchmark generators, fixtures, scripts, and real
+/// regression tests strictly read-only.
+fn is_contradicted_placeholder_test(dir: &Path, base: &str, path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    let is_rs_test = low.ends_with(".rs")
+        && low.split('/').any(|p| p == "tests")
+        && !low.ends_with("/pgo.rs")
+        && low != "tests/pgo.rs"
+        && !low.split('/').any(|p| matches!(p, "fixtures" | "scripts" | "benches" | "benchmarks"));
+    if !is_rs_test {
+        return false;
+    }
+    let Ok(orig) = git(dir, &["show", &format!("{base}:{path}")]) else {
+        return false;
+    };
+    let o = orig.to_ascii_lowercase();
+    o.contains("unsupported") || o.contains("unimplemented") || o.contains("not implemented")
 }
 
 /// Snapshot untracked tests too, without staging anything in the user's T3 thread.
@@ -1463,6 +1485,21 @@ mod tests {
         fs::write(repo.join(generator), "changed\n")?;
         assert!(diff(repo, &head(repo, "main")?, &wave_policy).is_err());
         fs::write(repo.join(generator), "original\n")?;
+        // Ordinary tests asserting an "unsupported" placeholder may be updated in place.
+        let placeholder = "tests/vif_stub.rs";
+        fs::create_dir_all(repo.join("tests"))?;
+        fs::write(
+            repo.join(placeholder),
+            "#[test] fn rejects() { assert!(err.contains(\"unsupported\")); }\n",
+        )?;
+        git(repo, &["add", placeholder])?;
+        git(repo, &["commit", "-m", "placeholder test"])?;
+        fs::write(
+            repo.join(placeholder),
+            "#[test] fn supported() { assert!(ok); }\n",
+        )?;
+        let (_, paths) = diff(repo, &head(repo, "main")?, &policy)?;
+        assert_eq!(paths, [placeholder]);
         Ok(())
     }
 

@@ -342,7 +342,7 @@ fn methods(available: &[String]) -> Result<String> {
 }
 
 const FEATURE_SCOPE: &str = "Use feature only for a new product capability, test tool, fixture or independent benchmark. A request to build a benchmark requires the actual runnable comparison. Never substitute a speedup, defect fix or changed benchmark gate. Speedups, optimizer discrepancies and validation bugs still require their dedicated checks where configured. If the task needs both a new capability and such changes, split it into separate single-purpose cards using check='split' when available (otherwise block and request separate cards).";
-const FEATURE_PATHS: &str = "Only edit ordinary product sources or add new tests, Rust examples or benches, fixtures (.json/.txt/.csv under fixtures, benches or benchmarks) and scripts/<name>.py. Document interfaces in source comments or a tested contract fixture. Standalone Markdown files are outside this policy. Preserve existing tests, benchmarks, scripts, fixtures and all verification gates. Never change manifests, dependencies, configuration, CI or generated files. Include new tests that execute and assert the requested behavior under the trusted project suite. For Rust include a NEW <package>/tests/<name>.rs with #[test] and assert!, assert_eq! or assert_ne!. For new Python scripts include NEW scripts/test_<name>.py with unittest.TestCase, def test_ methods and self.assert checks, runnable by unittest discovery from scripts. Keep new tests concise and targeted (aim for 50-150 lines covering core behavior and edge cases; avoid bloated standalone harnesses).";
+const FEATURE_PATHS: &str = "Only edit ordinary product sources or add new tests, Rust examples or benches, fixtures (.json/.txt/.csv under fixtures, benches or benchmarks) and scripts/<name>.py. Document interfaces in source comments or a tested contract fixture. Standalone Markdown files are outside this policy. Preserve existing tests, benchmarks, scripts, fixtures and all verification gates — except when an existing tests/*.rs assertion directly asserts that the exact newly implemented capability is unsupported/unimplemented, in which case replace only that contradicted placeholder assertion in place (keep remaining unsupported coverage and pgo.rs intact). Never change manifests, dependencies, configuration, CI or generated files. Include new tests that execute and assert the requested behavior under the trusted project suite. For Rust include a NEW <package>/tests/<name>.rs with #[test] and assert!, assert_eq! or assert_ne!. For new Python scripts include NEW scripts/test_<name>.py with unittest.TestCase, def test_ methods and self.assert checks, runnable by unittest discovery from scripts. Keep new tests concise and targeted (aim for 50-150 lines covering core behavior and edge cases; avoid bloated standalone harnesses).";
 
 fn selection_rules(available: &[String]) -> String {
     let rules = if available.iter().any(|key| key == "project") {
@@ -638,8 +638,8 @@ pub fn sanitize_probe(
         "required": ["found", "title", "evidence", "check"],
         "properties": {
             "found": { "type": "boolean" },
-            "title": { "type": "string" },
-            "evidence": { "type": "string" },
+            "title": { "type": "string", "maxLength": 140 },
+            "evidence": { "type": "string", "minLength": 20, "maxLength": 3600 },
             "check": { "type": "string", "enum": allowed }
         }
     });
@@ -657,8 +657,8 @@ pub fn sanitize_probe(
         return Ok(None);
     }
     let check = choose(&reply, &allowed)?;
-    let title = field(&reply, "title", 140)?;
-    let pub_ev = field(&reply, "evidence", 2000)?;
+    let title: String = field(&reply, "title", 180)?.chars().take(140).collect();
+    let pub_ev: String = field(&reply, "evidence", 4000)?.chars().take(3600).collect();
     Ok(Some(json!({
         "title": title,
         "evidence": pub_ev,
@@ -1296,7 +1296,7 @@ pub fn review(
     } else if policy.focus == "feature" && !policy.wave_scope.is_empty() {
         "Return OUT_OF_SCOPE for a replaced workload, changed verification gate or out-of-scope edit. For planned rolling-wave roadmap cards, accept planned codegen/runtime optimizations, refactors, bug fixes, and wave-scoped documentation, screenshots/media, or compiled/binary fixtures explicitly listed in rolling_wave.scope when they directly satisfy the card's acceptance criteria. If rolling_wave.scope explicitly includes a modified existing test file, accept edits to that test only when updating assertions that previously required the newly implemented feature to be unsupported or unimplemented, and reject any weakened regression coverage. For benchmark work verify comparable workloads and independent expected results. Verify each acceptance criterion independently from the patch, tests and observed results. Reject if any criterion is unmet, the plan omits requested behavior or the evidence relies solely on worker claims."
     } else if policy.focus == "feature" {
-        "Return OUT_OF_SCOPE for a speedup, defect fix, replaced workload or changed verification gate. Require actual new functionality and new tests with meaningful assertions. If rolling_wave.scope explicitly includes a modified existing test file, accept edits to that test only when updating assertions that previously required the newly implemented feature to be unsupported or unimplemented, and reject any weakened regression coverage. For benchmark work verify comparable workloads and independent expected results. Verify each acceptance criterion independently from the patch, tests and observed results. Reject if any criterion is unmet, the plan omits requested behavior or the evidence relies solely on worker claims."
+        "Return OUT_OF_SCOPE for a speedup, defect fix, replaced workload or changed verification gate. Require actual new functionality and meaningful tests. If an existing tests/*.rs file is modified to replace a placeholder assertion that previously required the newly implemented feature to return an unsupported/unimplemented error, accept that edit only when remaining regression and unsupported coverage stays intact; reject any weakened regression coverage. For benchmark work verify comparable workloads and independent expected results. Verify each acceptance criterion independently from the patch, tests and observed results. Reject if any criterion is unmet, the plan omits requested behavior or the evidence relies solely on worker claims."
     } else if policy.focus == "project" {
         "Require focused regression coverage for the reported behavior and before/after measurements for any speed claim. Check that the project's actual test commands exercise the fix. Reject changes that bypass checks or modify build machinery. If the card itself is a repair of failing checks on the branch, the failing check is the regression coverage, and correcting an existing assertion is in scope only when the card's conditions are met: the current source shows the behavior changed on purpose and equivalent coverage remains."
     } else {

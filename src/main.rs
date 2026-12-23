@@ -117,7 +117,7 @@ struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     game_benchmark: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    local_probe: Option<PathBuf>,
+    local_probe: Option<probe::ProbeCmd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_pr: Option<String>,
     #[serde(default)]
