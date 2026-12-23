@@ -92,9 +92,110 @@ fn has_live_dependent(db: &Db, id: &str) -> bool {
     })
 }
 
+use std::collections::BTreeSet;
+
+/// Generic stop words stripped when comparing card titles for duplicate detection.
+const DUP_STOP_WORDS: &[&str] = &[
+    "a", "an", "the", "to", "in", "on", "for", "of", "and", "or", "with", "by", "from", "via",
+    "into", "when", "that", "so", "without", "as", "at", "is", "are", "not", "ignores", "missing",
+    "wrong", "fails", "add", "support", "handle", "implement", "fix", "wire", "accept", "allow",
+    "enable", "track", "expose", "back", "decode", "opt", "optin", "additive", "existing", "new",
+    "all", "per", "only", "mode", "modes", "helper", "helpers", "backing", "semantics", "handling",
+    "tracking", "forwarding", "register", "registers", "stateful", "bounded", "src", "lib",
+    "runtime", "tests", "test",
+];
+
+fn title_tokens(title: &str) -> BTreeSet<String> {
+    let normalized = title.to_ascii_lowercase().replace("opt-in", "optin");
+    normalized
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .filter(|tok| tok.len() >= 2 && !DUP_STOP_WORDS.contains(tok))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn nontest_files(files: &[String]) -> BTreeSet<String> {
+    files
+        .iter()
+        .map(|f| f.replace('\\', "/").to_ascii_lowercase())
+        .filter(|f| !f.starts_with("tests/") && !f.starts_with("test/"))
+        .collect()
+}
+
+fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> (usize, f64) {
+    if a.is_empty() || b.is_empty() {
+        return (0, 0.0);
+    }
+    let shared = a.intersection(b).count();
+    let union = a.len() + b.len() - shared;
+    (shared, shared as f64 / union as f64)
+}
+
+fn is_duplicate_pair(
+    a_toks: &BTreeSet<String>,
+    a_files: &BTreeSet<String>,
+    b_toks: &BTreeSet<String>,
+    b_files: &BTreeSet<String>,
+) -> bool {
+    let (shared, score) = jaccard(a_toks, b_toks);
+    if shared < 2 {
+        return false;
+    }
+    if !a_files.is_empty() && !b_files.is_empty() {
+        !a_files.is_disjoint(b_files) && (score >= 0.65 || (shared >= 3 && score >= 0.60))
+    } else {
+        score >= 0.80
+    }
+}
+
+fn is_urgent(i: &Item) -> bool {
+    i.order["priority"] == true || probe::is_probe_card(i)
+}
+
+fn is_unattended_scan(db: &Db, item: &Item) -> bool {
+    let id = item.id();
+    id.starts_with("scan-")
+        && item.order["manualCard"] != true
+        && !wave::tracks(db, id)
+        && db.active_for(id).is_none()
+        && item.pending.is_none()
+        && item.reconciling.is_none()
+        && item.publication.is_none()
+        && item.report_checkpoint.is_none()
+        && item.check_input_at.is_none()
+        && item.resolution.is_none()
+        && !item.order["adoptedCommits"].is_array()
+        && !item.order["pullRequest"].is_object()
+        && !has_live_dependent(db, id)
+}
+
+fn duplicate_winner_rank(item: &Item, idx: usize) -> (u8, u8, u8, std::cmp::Reverse<DateTime<Utc>>, std::cmp::Reverse<usize>) {
+    let stage_rank = match item.stage {
+        Stage::Apply => 4,
+        Stage::Ready => 3,
+        Stage::Checking => 2,
+        Stage::Queued => 1,
+        _ => 0,
+    };
+    let non_scan = u8::from(!item.id().starts_with("scan-"));
+    let has_patch = u8::from(!item.patch.is_empty());
+    let at = item.order["at"]
+        .as_str()
+        .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    (
+        stage_rank,
+        non_scan,
+        has_patch,
+        std::cmp::Reverse(at),
+        std::cmp::Reverse(idx),
+    )
+}
+
 /// Automatically archive unattended auto-discovered `scan-*` cards that are
 /// parked in `Blocked` and superseded either by an active roadmap or by newer
-/// commits on the target branch after a grace period.
+/// commits on the target branch after a grace period, or open `scan-*` cards
+/// that clearly duplicate an already-applied or higher-ranked live card.
 pub(crate) fn sweep_stale(
     c: &Config,
     db: &mut Db,
@@ -103,28 +204,16 @@ pub(crate) fn sweep_stale(
 ) -> bool {
     let has_wave = db.wave.is_some();
     let cutoff = now - chrono::Duration::hours(STALE_SCAN_HOURS);
-    let mut to_archive: Vec<(usize, &'static str)> = Vec::new();
+    let mut to_archive: Vec<(usize, String)> = Vec::new();
     for (idx, item) in db.items.iter().enumerate() {
-        let id = item.id();
-        if item.stage != Stage::Blocked
-            || !id.starts_with("scan-")
-            || item.order["manualCard"] == true
-            || wave::tracks(db, id)
-            || db.active_for(id).is_some()
-            || item.pending.is_some()
-            || item.reconciling.is_some()
-            || item.publication.is_some()
-            || item.report_checkpoint.is_some()
-            || item.check_input_at.is_some()
-            || item.resolution.is_some()
-            || item.order["adoptedCommits"].is_array()
-            || item.order["pullRequest"].is_object()
-            || has_live_dependent(db, id)
-        {
+        if item.stage != Stage::Blocked || !is_unattended_scan(db, item) {
             continue;
         }
         if has_wave {
-            to_archive.push((idx, "Archived automatically: superseded by active roadmap."));
+            to_archive.push((
+                idx,
+                "Archived automatically: superseded by active roadmap.".into(),
+            ));
         } else if let Some(tip) = base
             && !tip.is_empty()
             && !item.base.is_empty()
@@ -134,23 +223,81 @@ pub(crate) fn sweep_stale(
         {
             to_archive.push((
                 idx,
-                "Archived automatically: stale blocked scan superseded by newer commits.",
+                "Archived automatically: stale blocked scan superseded by newer commits.".into(),
             ));
         }
     }
-    if to_archive.is_empty() {
-        return false;
-    }
+    let meta: Vec<_> = db
+        .items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            (
+                title_tokens(item.title()),
+                nontest_files(&item.files),
+                duplicate_winner_rank(item, idx),
+            )
+        })
+        .collect();
+    let mut archived_reason: Vec<Option<String>> = vec![None; db.items.len()];
     for (idx, reason) in to_archive {
+        archived_reason[idx] = Some(reason);
+    }
+    for idx in 0..db.items.len() {
+        if archived_reason[idx].is_some()
+            || !matches!(db.items[idx].stage, Stage::Queued | Stage::Checking)
+            || !is_unattended_scan(db, &db.items[idx])
+        {
+            continue;
+        }
+        let (ref toks, ref files, rank) = meta[idx];
+        let mut reason = None;
+        for (other_idx, other) in db.items.iter().enumerate() {
+            if other_idx == idx || archived_reason[other_idx].is_some() {
+                continue;
+            }
+            let (ref other_toks, ref other_files, other_rank) = meta[other_idx];
+            if other.stage == Stage::Applied
+                && is_duplicate_pair(toks, files, other_toks, other_files)
+            {
+                reason = Some(format!(
+                    "Archived automatically: duplicate of already-applied card {}.",
+                    other.id()
+                ));
+                break;
+            }
+            if matches!(
+                other.stage,
+                Stage::Queued | Stage::Checking | Stage::Ready | Stage::Apply
+            ) && other_rank > rank
+                && is_duplicate_pair(toks, files, other_toks, other_files)
+            {
+                reason = Some(format!(
+                    "Archived automatically: duplicate of live card {}.",
+                    other.id()
+                ));
+                break;
+            }
+        }
+        if reason.is_some() {
+            archived_reason[idx] = reason;
+        }
+    }
+    let mut changed = false;
+    for (idx, maybe_reason) in archived_reason.into_iter().enumerate() {
+        let Some(reason) = maybe_reason else {
+            continue;
+        };
         let item = &mut db.items[idx];
         item.stage = Stage::Archived;
         item.order["staleArchived"] = true.into();
-        item.order["reason"] = reason.into();
+        item.order["reason"] = reason.clone().into();
         item.revision += 1;
-        item.report("stale", "Stoke", reason);
+        item.report("stale", "Stoke", &reason);
         eprintln!("{} {} {reason}", now, item.id());
+        changed = true;
     }
-    true
+    changed
 }
 
 const DISCOVERY_BACKLOG_CAP: usize = 20;
@@ -430,14 +577,29 @@ fn discover_with(
             for task in tasks {
                 let title = task["title"].as_str().context("missing scan title")?;
                 let evidence = task["evidence"].as_str().context("missing scan evidence")?;
+                let cand_toks = title_tokens(title);
+                let empty_files = BTreeSet::new();
                 if matches!(task["action"].as_str(), Some("retry" | "prepare")) {
                     recover(c, &mut db, base, &offered, &task);
                 } else if !recovering
                     && !(goal.trim().is_empty() && task["check"] == "feature")
-                    && !db
-                        .items
-                        .iter()
-                        .any(|i| i.title().eq_ignore_ascii_case(title) || i.evidence == evidence)
+                    && !db.items.iter().any(|i| {
+                        i.title().eq_ignore_ascii_case(title)
+                            || i.evidence == evidence
+                            || (matches!(
+                                i.stage,
+                                Stage::Applied
+                                    | Stage::Queued
+                                    | Stage::Checking
+                                    | Stage::Ready
+                                    | Stage::Apply
+                            ) && is_duplicate_pair(
+                                &cand_toks,
+                                &empty_files,
+                                &title_tokens(i.title()),
+                                &nontest_files(&i.files),
+                            ))
+                    })
                 {
                     let mut item = Item::new(&format!("scan-{}", nonce()), title, evidence.into());
                     item.focus = task["check"].as_str().context("missing method")?.into();
@@ -1026,10 +1188,11 @@ pub fn queue(db: &Db, paused: bool, now: DateTime<Utc>) -> Vec<usize> {
         match i.stage {
             Stage::Apply => orders.push((0, at, idx)),
             _ if paused => continue,
-            Stage::Checking => checks.push((at, idx)),
+            Stage::Checking if is_urgent(i) => orders.push((1, at, idx)),
+            Stage::Checking => checks.push((u8::from(i.id().starts_with("scan-")), at, idx)),
             Stage::Queued if i.pending.is_none() && db.cooling_down(now) => continue,
             Stage::Queued if i.check_input_at.is_some_and(|t| t > now) => continue,
-            Stage::Queued if i.order["priority"] == true => orders.push((1, at, idx)),
+            Stage::Queued if is_urgent(i) => orders.push((1, at, idx)),
             Stage::Queued => {
                 let rank = if i.check_input_at.is_some() {
                     2
@@ -1050,10 +1213,10 @@ pub fn queue(db: &Db, paused: bool, now: DateTime<Utc>) -> Vec<usize> {
     }
     orders.sort_by_key(|(r, t, _)| (*r, *t));
     work.sort_by_key(|(r, t, _)| (*r, *t));
-    checks.sort_by_key(|(t, _)| *t);
+    checks.sort_by_key(|(r, t, _)| (*r, *t));
     let mut result: Vec<_> = orders.into_iter().map(|(_, _, idx)| idx).collect();
     let mut work = work.into_iter().map(|(_, _, idx)| idx);
-    let mut checks = checks.into_iter().map(|(_, idx)| idx);
+    let mut checks = checks.into_iter().map(|(_, _, idx)| idx);
     while work.len() + checks.len() > 0 {
         if db.recheck_next {
             result.extend(checks.next());
@@ -1693,6 +1856,127 @@ mod tests {
         assert_eq!(db.items[3].stage, Stage::Blocked);
         assert_eq!(db.items[4].stage, Stage::Blocked);
         assert_eq!(db.items[6].stage, Stage::Blocked);
+        Ok(())
+    }
+
+    #[test]
+    fn probe_and_priority_checks_preempt_scan_backlog() {
+        let now = Utc::now();
+        let mut db = Db::default();
+        let mut old_scan = Item::new("scan-old", "Old scan", String::new());
+        old_scan.stage = Stage::Checking;
+        old_scan.order["at"] = json!(now - chrono::Duration::hours(4));
+
+        let mut report_chk = Item::new("report-chk", "Report recheck", String::new());
+        report_chk.stage = Stage::Checking;
+        report_chk.order["at"] = json!(now - chrono::Duration::hours(1));
+
+        let mut probe_chk = Item::new("probe-chk", "Probe recheck", String::new());
+        probe_chk.stage = Stage::Checking;
+        probe_chk.order["localProbe"] = true.into();
+        probe_chk.order["at"] = json!(now);
+
+        let mut scan_q = Item::new("scan-new", "New scan", String::new());
+        scan_q.order["at"] = json!(now - chrono::Duration::hours(3));
+
+        let mut prio_chk = Item::new("scan-prio", "Priority check", String::new());
+        prio_chk.stage = Stage::Checking;
+        prio_chk.order["priority"] = true.into();
+        prio_chk.order["at"] = json!(now + chrono::Duration::minutes(1));
+
+        db.items = vec![old_scan, report_chk, probe_chk, scan_q, prio_chk];
+        // Urgent probe and priority checks preempt everything; with recheck_next=false,
+        // queued work alternates ahead of ordinary checks, and report checks beat scan checks.
+        assert_eq!(queue(&db, false, now), [2, 4, 3, 1, 0]);
+        db.recheck_next = true;
+        assert_eq!(queue(&db, false, now), [2, 4, 1, 3, 0]);
+    }
+
+    #[test]
+    fn sweep_stale_archives_duplicate_scans_conservatively() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let c = Config {
+            name: "demo".into(),
+            repo: tmp.path().into(),
+            repository: "org/demo".into(),
+            branch: "main".into(),
+            state: tmp.path().into(),
+            minutes: 30,
+            workers: 1,
+            port: 4032,
+            game_benchmark: None,
+            local_probe: None,
+            helium_execution: true,
+            gemini_discovery: false,
+            auto_pr: None,
+            auto_merge: false,
+            t3_bridge: PathBuf::new(),
+            env: Default::default(),
+            path_prepend: vec![],
+            available: vec!["project".into(), "feature".into()],
+        };
+        let now = Utc::now();
+
+        let mut applied = Item::new("scan-applied", "Fix widget cache eviction policy", "e1".into());
+        applied.stage = Stage::Applied;
+        applied.files = vec!["src/cache.rs".into()];
+
+        let mut dup_applied_same_file =
+            Item::new("scan-dup-applied", "Fix widget cache eviction rules", "e2".into());
+        dup_applied_same_file.stage = Stage::Checking;
+        dup_applied_same_file.files = vec!["src/cache.rs".into(), "tests/cache.rs".into()];
+        dup_applied_same_file.patch = "diff".into();
+
+        // Same words on a disjoint non-test file must NOT be archived.
+        let mut distinct_file =
+            Item::new("scan-other-file", "Fix widget cache eviction policy", "e3".into());
+        distinct_file.stage = Stage::Checking;
+        distinct_file.files = vec!["src/emitter.rs".into()];
+        distinct_file.patch = "diff".into();
+
+        let mut open_older =
+            Item::new("scan-older", "Support alpha mask blending in renderer", "e4".into());
+        open_older.stage = Stage::Checking;
+        open_older.files = vec!["src/render.rs".into()];
+        open_older.patch = "diff".into();
+        open_older.order["at"] = json!(now - chrono::Duration::hours(2));
+
+        let mut open_newer =
+            Item::new("scan-newer", "Add opt-in alpha mask blending to renderer", "e5".into());
+        open_newer.stage = Stage::Checking;
+        open_newer.files = vec!["src/render.rs".into()];
+        open_newer.patch = "diff".into();
+        open_newer.order["at"] = json!(now - chrono::Duration::hours(1));
+
+        let mut open_probe =
+            Item::new("probe-mask", "Support alpha mask blending in renderer", "e6".into());
+        open_probe.stage = Stage::Queued;
+        open_probe.order["localProbe"] = true.into();
+        open_probe.order["at"] = json!(now);
+
+        let mut queued_paraphrase =
+            Item::new("scan-q-dup", "Support alpha mask blending in renderer", "e7".into());
+        queued_paraphrase.stage = Stage::Queued;
+        queued_paraphrase.order["at"] = json!(now);
+
+        let mut db = Db::default();
+        db.items = vec![
+            applied,
+            dup_applied_same_file,
+            distinct_file,
+            open_older,
+            open_newer,
+            open_probe,
+            queued_paraphrase,
+        ];
+        assert!(sweep_stale(&c, &mut db, Some("bbb222"), now));
+        assert_eq!(db.items[0].stage, Stage::Applied);
+        assert_eq!(db.items[1].stage, Stage::Archived);
+        assert_eq!(db.items[2].stage, Stage::Checking);
+        assert_eq!(db.items[3].stage, Stage::Checking);
+        assert_eq!(db.items[4].stage, Stage::Archived);
+        assert_eq!(db.items[5].stage, Stage::Queued);
+        assert_eq!(db.items[6].stage, Stage::Archived);
         Ok(())
     }
 }

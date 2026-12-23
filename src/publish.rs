@@ -80,14 +80,28 @@ pub fn settling(c: &Config, i: &Item) -> bool {
 // local until the first PR settles and the dispatcher refreshes the base.
 pub fn next<'a>(c: &Config, db: &'a Db, now: DateTime<Utc>) -> Option<&'a Item> {
     let polling = db.items.iter().any(|i| pending(c, i));
-    db.items.iter().find(|i| {
-        due(c, i, now)
-            && (crate::health::allows(db, i) || pending(c, i))
-            && crate::wave::eligible(db,i)
-            && (!polling || pending(c, i))
-            && db.active_for(i.id()).is_none()
-            && board::waiting_for(db, i).is_empty()
-    })
+    db.items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| {
+            due(c, i, now)
+                && (crate::health::allows(db, i) || pending(c, i))
+                && crate::wave::eligible(db, i)
+                && (!polling || pending(c, i))
+                && db.active_for(i.id()).is_none()
+                && board::waiting_for(db, i).is_empty()
+        })
+        .min_by_key(|(idx, i)| {
+            let urgent = i.order["priority"] == true || crate::probe::is_probe_card(i);
+            let is_scan = i.id().starts_with("scan-");
+            (
+                u8::from(!pending(c, i)),
+                u8::from(!urgent),
+                u8::from(is_scan),
+                *idx,
+            )
+        })
+        .map(|(_, i)| i)
 }
 
 pub fn busy(c: &Config, i: &Item) -> bool {
@@ -807,6 +821,43 @@ mod tests {
             fs::read_to_string(repo.join("a.rs"))?,
             "private work in progress"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn next_prioritizes_probe_and_priority_ready_cards_before_scans() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = fixture(tmp.path())?;
+        c.auto_pr = Some("org/demo".into());
+        let now = Utc::now();
+        let make_ready = |id: &str| {
+            let mut i = Item::new(id, id, String::new());
+            i.stage = Stage::Ready;
+            i.base = "base1".into();
+            i.focus = "project".into();
+            i.publish_to = c.auto_pr.clone();
+            i.reviewed_scope = i.scope_key();
+            i.publication = Some(Approval {
+                patch: digest(&i.patch),
+                base: "base1".into(),
+                tree: "tree1".into(),
+                attempts: 0,
+                retry_at: now - chrono::Duration::seconds(1),
+                pull: None,
+                initial_wait: false,
+                game_gate: None,
+            });
+            i
+        };
+        let scan = make_ready("scan-1");
+        let report = make_ready("report-1");
+        let mut probe = make_ready("probe-1");
+        probe.order["localProbe"] = true.into();
+        let mut db = Db::default();
+        db.items = vec![scan, report, probe];
+        assert_eq!(next(&c, &db, now).map(Item::id), Some("probe-1"));
+        db.items.remove(2);
+        assert_eq!(next(&c, &db, now).map(Item::id), Some("report-1"));
         Ok(())
     }
 }
