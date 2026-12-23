@@ -435,6 +435,11 @@ pub fn execute(
             item.order.as_object_mut().unwrap().remove(key);
         }
         item.order["threadId"] = json!(turn.thread);
+        // Every checkout this card used goes once the card lands.
+        match item.order["branches"].as_array_mut() {
+            Some(all) => all.push(json!(turn.branch)),
+            None => item.order["branches"] = json!([turn.branch]),
+        }
         item.order["plainJsonResult"] = turn.plain_json.into();
         item.pending = Some(turn);
     }

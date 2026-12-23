@@ -18,10 +18,17 @@ pub fn run(repo: &Path, db: &Shared, running: &dyn Fn() -> bool) {
                 .iter()
                 .any(|i| i.pending.as_ref().is_some_and(|t| t.branch == branch))
         };
-        match sweep(repo, &root, &pending, running, IDLE) {
+        let landed = |branch: &str| {
+            db.lock()
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.stage == Stage::Applied && !i.commit.is_empty() && i.ran_on(branch))
+        };
+        match sweep(repo, &root, &pending, &landed, running, IDLE) {
             Ok(0) => (),
             Ok(n) => eprintln!(
-                "{} {} cleaned {n} idle Cargo profiles",
+                "{} {} cleaned {n} idle builds and landed worktrees",
                 Utc::now(),
                 repo.display()
             ),
@@ -38,6 +45,7 @@ fn sweep(
     repo: &Path,
     root: &Path,
     pending: &dyn Fn(&str) -> bool,
+    landed: &dyn Fn(&str) -> bool,
     running: &dyn Fn() -> bool,
     age: Duration,
 ) -> Result<usize> {
@@ -90,6 +98,13 @@ fn sweep(
         {
             continue;
         }
+        if landed(&branch) {
+            match retire(repo, &dir, path, &branch, id) {
+                Ok(()) => count += 1,
+                Err(e) => eprintln!("{} cleanup {}: {e:#}", Utc::now(), dir.display()),
+            }
+            continue;
+        }
         for profile in ["debug", "release"] {
             if !running() {
                 break;
@@ -102,6 +117,41 @@ fn sweep(
         }
     }
     Ok(count)
+}
+
+// The card has landed, so its checkout is only a copy. Anything still in it is
+// kept as a commit under refs/stoke/landed before the folder goes.
+fn retire(repo: &Path, dir: &Path, path: &Path, branch: &str, id: &str) -> Result<()> {
+    let head = git::head(dir, branch)?;
+    // Windows refuses to rename a folder that something still has open. Git would
+    // delete half of it, so find out first and try again on the next sweep.
+    let probe = dir.with_extension("landed");
+    fs::rename(dir, &probe).context("still in use")?;
+    fs::rename(&probe, dir)?;
+    let tmp = tempfile::tempdir()?;
+    let index = tmp.path().join("index");
+    git::run(dir, Some(&index), &["read-tree", &head], "")?;
+    git::run(dir, Some(&index), &["add", "-A"], "")?;
+    let tree = git::run(dir, Some(&index), &["write-tree"], "")?;
+    let args = [
+        "-c",
+        "user.name=Stoke",
+        "-c",
+        "user.email=stoke@localhost",
+        "commit-tree",
+        tree.trim(),
+        "-p",
+        &head,
+        "-m",
+        branch,
+    ];
+    let saved = git::git(repo, &args)?;
+    let reference = format!("refs/stoke/landed/{id}");
+    git::git(repo, &["update-ref", &reference, saved.trim()])?;
+    let path = path.to_str().context("worktree path")?;
+    git::git(repo, &["worktree", "remove", "--force", path])?;
+    git::git(repo, &["branch", "-D", branch])?;
+    Ok(())
 }
 
 fn idle(path: &Path, age: Duration) -> bool {
@@ -201,17 +251,40 @@ mod tests {
         fs::write(base.join("deps/output"), "build")?;
         fs::write(base.join("app.exe"), "keep")?;
         fs::write(dir.join("uncommitted"), "keep")?;
-        let scan = |age| sweep(repo.path(), root.path(), &|_| false, &|| true, age);
+        let scan = |age| {
+            sweep(
+                repo.path(),
+                root.path(),
+                &|_| false,
+                &|_| false,
+                &|| true,
+                age,
+            )
+        };
         let now = Duration::ZERO;
         assert_eq!(scan(now)?, 0);
         fs::write(tag, "Signature: 8a477f597d28d172789f06886806bc55\n")?;
         assert_eq!(scan(IDLE)?, 0);
         assert_eq!(
-            sweep(repo.path(), root.path(), &|b| b == branch, &|| true, now)?,
+            sweep(
+                repo.path(),
+                root.path(),
+                &|b| b == branch,
+                &|_| true,
+                &|| true,
+                now
+            )?,
             0
         );
         assert_eq!(
-            sweep(repo.path(), repo.path(), &|_| false, &|| true, now)?,
+            sweep(
+                repo.path(),
+                repo.path(),
+                &|_| false,
+                &|_| true,
+                &|| true,
+                now
+            )?,
             0
         );
         git_at(repo.path(), &["worktree", "lock", dir.to_str().unwrap()])?;
@@ -230,6 +303,27 @@ mod tests {
         assert!(CACHE.iter().all(|name| !base.join(name).exists()));
         assert!(base.join("app.exe").is_file());
         assert!(dir.join("uncommitted").is_file());
+        let retire = || {
+            sweep(
+                repo.path(),
+                root.path(),
+                &|_| false,
+                &|b| b == branch,
+                &|| true,
+                now,
+            )
+        };
+        if cfg!(windows) {
+            let open = fs::File::open(dir.join("uncommitted"))?;
+            assert_eq!(retire()?, 0);
+            assert!(dir.join("uncommitted").is_file());
+            drop(open);
+        }
+        assert_eq!(retire()?, 1);
+        assert!(!dir.exists());
+        assert!(git_at(repo.path(), &["branch", "--list", &branch])?.is_empty());
+        let saved = format!("refs/stoke/landed/{id}:uncommitted");
+        assert_eq!(git_at(repo.path(), &["show", &saved])?, "keep");
         Ok(())
     }
 }

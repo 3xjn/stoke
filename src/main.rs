@@ -345,6 +345,11 @@ impl Item {
             fields.remove("measurement");
         }
     }
+    fn ran_on(&self, branch: &str) -> bool {
+        self.order["branches"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|b| b == branch))
+    }
     fn approved_base(&self) -> &str {
         if self.stage == Stage::Apply {
             return self.apply_tip.as_deref().unwrap_or(&self.base);
