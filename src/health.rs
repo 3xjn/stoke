@@ -33,9 +33,10 @@ pub fn repairs(i: &Item) -> bool {
     i.order["mainRepair"] == true
 }
 
-/// Whether this card may start or merge while the branch is in its current state.
+/// Whether this card may start or merge: a red branch admits only its repair, and
+/// a project with discovery off holds the cards Stoke invented itself.
 pub fn allows(db: &Db, i: &Item) -> bool {
-    !red(db) || repairs(i)
+    (!red(db) || repairs(i)) && !(db.hold_scans && i.id().starts_with("scan-"))
 }
 
 pub fn poll(c: &Config, d: &Shared) -> Result<()> {
@@ -275,6 +276,17 @@ mod tests {
         assert_eq!(stage("older"), Stage::Blocked);
         assert_eq!(stage(&id), Stage::Archived);
         assert!(engine::next_job(&db, false, Utc::now()).is_some());
+    }
+
+    #[test]
+    fn discovery_off_holds_only_self_invented_cards() {
+        let mut db = Db::default();
+        db.items.push(Item::new("scan-1", "scan", "scan".into()));
+        assert!(engine::next_job(&db, false, Utc::now()).is_some());
+        db.hold_scans = true;
+        assert!(engine::next_job(&db, false, Utc::now()).is_none());
+        db.items.push(Item::new("report-1", "filed", "filed".into()));
+        assert_eq!(engine::next_job(&db, false, Utc::now()), Some(1));
     }
 
     #[test]

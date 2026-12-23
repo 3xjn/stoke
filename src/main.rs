@@ -112,6 +112,9 @@ struct Config {
     workers: usize,
     #[serde(default)]
     gemini_discovery: bool,
+    /// Turn off to work only on filed cards. Existing scan cards are held, not removed.
+    #[serde(default = "default_discovery", skip_serializing_if = "Clone::clone")]
+    discovery: bool,
     #[serde(default)]
     helium_execution: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,6 +134,9 @@ struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     path_prepend: Vec<String>,
     state: PathBuf,
+}
+fn default_discovery() -> bool {
+    true
 }
 fn default_workers() -> usize {
     1
@@ -182,6 +188,8 @@ struct Db {
     active: Vec<V>,
     #[serde(skip)]
     scouting: Option<V>,
+    #[serde(skip)]
+    hold_scans: bool,
     #[serde(default)]
     discovery_error: String,
     #[serde(default)]
@@ -607,6 +615,7 @@ impl Worker {
         let lock = cfg.lock()?;
         let mut db = cfg.read()?;
         db.active.clear();
+        db.hold_scans = !cfg.discovery;
         for item in &mut db.items {
             if item.order["pullRequest"]["status"] == "publishing" {
                 item.order.as_object_mut().unwrap().remove("pullRequest");

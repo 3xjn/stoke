@@ -218,6 +218,7 @@ mod tests {
             local_probe: None,
             helium_execution: false,
             gemini_discovery: false,
+            discovery: true,
             t3_bridge: PathBuf::new(),
             env: Default::default(),
             path_prepend: vec![],

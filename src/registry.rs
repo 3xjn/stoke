@@ -150,6 +150,7 @@ impl Hub {
             local_probe: None,
             helium_execution: false,
             gemini_discovery: self.gemini,
+            discovery: true,
             t3_bridge: self.bridge.clone(),
             env: Default::default(),
             path_prepend: vec![],

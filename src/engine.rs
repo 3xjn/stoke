@@ -325,6 +325,9 @@ pub fn scout(c: &Config, d: &Shared) -> Result<()> {
         }
         return wave::poll(c, d);
     }
+    if !c.discovery {
+        return Ok(());
+    }
     let deferred = {
         let db = d.lock().unwrap();
         let now = Utc::now();
@@ -1709,6 +1712,7 @@ mod tests {
             local_probe: None,
             helium_execution: false,
             gemini_discovery: false,
+            discovery: true,
             auto_pr: None,
             auto_merge: false,
             t3_bridge: PathBuf::new(),
@@ -1776,6 +1780,7 @@ mod tests {
             local_probe: None,
             helium_execution: true,
             gemini_discovery: false,
+            discovery: true,
             auto_pr: None,
             auto_merge: false,
             t3_bridge: PathBuf::new(),
@@ -1908,6 +1913,7 @@ mod tests {
             local_probe: None,
             helium_execution: true,
             gemini_discovery: false,
+            discovery: true,
             auto_pr: None,
             auto_merge: false,
             t3_bridge: PathBuf::new(),
