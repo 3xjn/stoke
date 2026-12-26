@@ -366,7 +366,7 @@ fn selection_rules(available: &[String]) -> String {
     }
 }
 
-const KILN_BENCH: &str = "For new Kiln benchmarks that should join future performance checks, add crates/kiln-luau/tests/stoke_bench_<name>.rs (name uses lowercase ASCII letters, digits and underscores). Include a regular #[test] fn stoke_bench_inputs() with assertions. It writes target/stoke-bench/<stem>.luau starting with --!optimize 2 and a newline, with a factory returning a module as in pgo.rs and deterministic numeric module.tick(i), plus target/stoke-bench/<stem>.json with an independently derived array of 256 expected finite numbers for i=1..256. The stem includes stoke_bench_. Leave existing workloads unchanged. Include an assertion on the actual IR or emitted code showing that the intended path is exercised without instrumentation that defeats the case.";
+const KILN_BENCH: &str = "For new Kiln workloads whose results Stoke should check from now on, add crates/kiln-luau/tests/stoke_bench_<name>.rs (name uses lowercase ASCII letters, digits and underscores). Include a regular #[test] fn stoke_bench_inputs() with assertions. It writes target/stoke-bench/<stem>.luau starting with --!optimize 2 and a newline, with a factory returning a module as in pgo.rs and deterministic numeric module.tick(i), plus target/stoke-bench/<stem>.json with an independently derived array of 256 expected finite numbers for i=1..256. The stem includes stoke_bench_. Leave existing workloads unchanged. Include an assertion on the actual IR or emitted code showing that the intended path is exercised without instrumentation that defeats the case.";
 
 fn choose(value: &Value, available: &[String]) -> Result<String> {
     let method = field(value, "check", 40)?;
@@ -1063,7 +1063,7 @@ Run the relevant local tests before and after the fix when available. Do not ins
             r#"Make only minimal Rust edits under src/ and tests/ of these Kiln crates: {packages}.
 Preserve existing coverage and leave tests/pgo.rs and benchmark tooling unchanged.
 For a differential fix include a new regression in a crates/kiln-luau/tests/*.rs integration test that builds on the original branch and fails at runtime there.
-Stoke runs the full benchmarks independently. For optional benchmark inputs use cargo test --locked -p kiln-luau --test pgo pgo_bench_inputs -- --ignored
+Stoke measures speed itself, in the real game. Never measure it in Lune, which is another runtime than Roblox.
 Run cargo test --locked -p {tests}. Return fixed only on verified success."#
         )
     };

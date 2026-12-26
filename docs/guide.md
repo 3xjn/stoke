@@ -161,7 +161,7 @@ The default uses Claude Sonnet 5.5 for discovery and execution and Claude Opus 5
 
 ## Development
 
-Run `cargo test --release --locked` for local tests without provider calls. The ignored benchmark requires two Kiln copies and Lune. The frontend integrates with the desktop app through a source patch and uses the [upstream T3 license](../frontend/LICENSE-T3.txt). This is an independent project.
+Run `cargo test --release --locked` for local tests without provider calls. The frontend integrates with the desktop app through a source patch and uses the [upstream T3 license](../frontend/LICENSE-T3.txt). This is an independent project.
 ### Waiting for prerequisites
 
 Use `stoke backlog add --project example/app --title "Build the client" --depends-on report-EXAMPLE` with a prerequisite ID from the same board. Repeat the flag for each required card. The worker waits for every prerequisite to land with a recorded commit. A closed card, a passing check or an open pull request alone cannot release the dependent card. Inspect `dependsOn` and `waitingFor` with `stoke backlog list --project example/app`.

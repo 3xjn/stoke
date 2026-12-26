@@ -1018,17 +1018,22 @@ pub(crate) fn tested_tree(
         if policy.focus == "validation" {
             "kiln-ir tests passed".to_owned()
         } else {
-            let baseline = checkout(repo, head)?;
-            use crate::validation::{Check, compare};
-            if policy.focus != "performance" {
-                compare(baseline.path(), dir, Check::Differential)?
-            } else if let Some(driver) = &policy.game_benchmark {
-                let checks = compare(baseline.path(), dir, Check::Game)?;
-                let result = crate::game::compare(driver, baseline.path(), dir)?;
-                format!("{checks} {result}")
-            } else {
-                compare(baseline.path(), dir, Check::Synthetic)?
+            let mut checks = format!("{} tests passed.", policy.packages.join(", "));
+            let workloads = crate::validation::check_workloads(dir)?;
+            checks.push_str(&format!(
+                " {workloads} workloads gave their expected results."
+            ));
+            if policy.focus == "performance" {
+                // Speed only counts where the game runs. Lune is another runtime with other costs.
+                let driver = policy
+                    .game_benchmark
+                    .as_ref()
+                    .context("Set game_benchmark, speed is only measured in the game")?;
+                let baseline = checkout(repo, head)?;
+                checks.push_str(" ");
+                checks.push_str(&crate::game::compare(driver, baseline.path(), dir)?);
             }
+            checks
         }
     };
     ensure!(
