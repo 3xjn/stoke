@@ -4,29 +4,15 @@ mod gate;
 
 use std::process::{Command, exit};
 
-/// Tie the build to this process, so an agent's command timeout cannot leave
-/// an orphaned build running after its slot is released.
+/// This process itself, so an agent's command timeout cannot leave an orphaned build
+/// running after its slot is released.
 #[cfg(windows)]
-fn contain() -> std::io::Result<()> {
-    use windows_sys::Win32::System::{JobObjects::*, Threading::GetCurrentProcess};
-    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // The job handle is deliberately kept open until exit. Closing it kills the job.
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null()
-            || SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const info).cast(),
-                size_of_val(&info) as u32,
-            ) == 0
-            || AssignProcessToJobObject(job, GetCurrentProcess()) == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
+struct This;
+#[cfg(windows)]
+impl std::os::windows::io::AsRawHandle for This {
+    fn as_raw_handle(&self) -> std::os::windows::io::RawHandle {
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() }
     }
-    Ok(())
 }
 
 fn main() {
@@ -45,10 +31,13 @@ fn main() {
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(gate::FLAGS);
-        if let Err(e) = contain() {
-            eprintln!("stoke-cargo: build may outlive this command: {e}");
+        match gate::Job::new(&This) {
+            // Dropping the job would end this process too, so it stays open until exit.
+            Ok(job) => std::mem::forget(job),
+            Err(e) => eprintln!("stoke-cargo: build may outlive this command: {e}"),
         }
     }
+    let _cache = std::env::var_os("CARGO_TARGET_DIR").and_then(|dir| gate::using(dir.as_ref()));
     // A broken gate must not stop an agent from verifying its work.
     let _slot = (!light).then(|| {
         cmd.env(gate::HELD, "1");

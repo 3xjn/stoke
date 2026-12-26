@@ -1,10 +1,11 @@
-//! Machine-wide limit on heavy builds, shared by Stoke and the agents' stoke-cargo.
+//! What Stoke and the agents' stoke-cargo share: a machine-wide limit on heavy builds, and
+//! runs that end with everything they started.
 //! Slots are OS file locks, so a crashed or killed holder always frees its slot.
 use std::{
     fs, io,
     path::{Path, PathBuf},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 // ponytail: fixed limits, make them config when a second machine needs other values.
@@ -21,11 +22,63 @@ pub const FLAGS: u32 = 0x08000000 | 0x00004000; // CREATE_NO_WINDOW | BELOW_NORM
 /// Holds one build slot until dropped. Empty when an outer process already holds one.
 pub struct Slot(#[allow(dead_code)] Option<fs::File>);
 
-fn home() -> PathBuf {
+/// Ends a process and everything it started when dropped. Windows closes the handle of a
+/// crashed Stoke too, so nothing outlives its run.
+#[cfg(windows)]
+pub struct Job(#[allow(dead_code)] std::os::windows::io::OwnedHandle);
+#[cfg(windows)]
+impl Job {
+    pub fn new(process: &impl std::os::windows::io::AsRawHandle) -> io::Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::*;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = OwnedHandle::from_raw_handle(job);
+            if SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            ) == 0
+                || AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(job))
+        }
+    }
+}
+// ponytail: only the program itself ends elsewhere, use process groups when Stoke runs there.
+#[cfg(not(windows))]
+pub struct Job;
+#[cfg(not(windows))]
+impl Job {
+    pub fn new<T>(_: &T) -> io::Result<Self> {
+        Ok(Self)
+    }
+}
+
+pub fn home() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join(".local/state/stoke/build-slots")
+}
+
+/// Marks a folder of Stoke's cache as used until the file is dropped. Other folders have no lock.
+#[allow(dead_code)] // for stoke-cargo
+pub fn using(dir: &Path) -> Option<fs::File> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.with_extension("lock"))
+        .ok()?;
+    file.lock_shared().ok()?;
+    file.set_modified(SystemTime::now()).ok()?;
+    Some(file)
 }
 
 fn try_slot(dir: &Path) -> io::Result<Option<fs::File>> {
@@ -64,7 +117,7 @@ pub fn acquire(notice: impl Fn(&str)) -> io::Result<Slot> {
     if std::env::var_os(HELD).is_some() {
         return Ok(Slot(None));
     }
-    let dir = home();
+    let dir = home().join(".local/state/stoke/build-slots");
     fs::create_dir_all(&dir)?;
     let mut told = false;
     let file = loop {
@@ -100,6 +153,25 @@ mod tests {
         assert!(try_slot(dir.path())?.is_none());
         held.pop();
         assert!(try_slot(dir.path())?.is_some());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_run_ends_with_everything_it_started() -> io::Result<()> {
+        use std::process::{Command, Stdio};
+        // The outer program ends at once. The inner one would run for a minute, and it keeps
+        // the pipe open that this test reads to the end.
+        let mut outer = Command::new("cmd")
+            .args(["/C", "start /B ping -n 60 127.0.0.1"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let job = Job::new(&outer)?;
+        outer.wait()?;
+        let start = Instant::now();
+        drop(job);
+        io::copy(outer.stdout.as_mut().unwrap(), &mut io::sink())?;
+        assert!(start.elapsed() < Duration::from_secs(20));
         Ok(())
     }
 }

@@ -168,6 +168,8 @@ pub(crate) fn run(cmd: &mut Command, name: &str, prompt: &str, timeout: Duration
         })
         .spawn()
         .with_context(|| format!("Could not start {name}. Check its local CLI installation."))?;
+    // The Windows entry point can spawn both Node and a native CLI.
+    let _job = crate::gate::Job::new(&child);
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -189,15 +191,6 @@ pub(crate) fn run(cmd: &mut Command, name: &str, prompt: &str, timeout: Duration
             return Ok(());
         }
         if start.elapsed() >= timeout {
-            // The Windows entry point can spawn both Node and a native CLI.
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                let _ = Command::new("taskkill.exe")
-                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                    .creation_flags(0x08000000)
-                    .output();
-            }
             let _ = child.kill();
             let _ = child.wait();
             bail!("{name} timed out after {} minutes", timeout.as_secs() / 60);

@@ -32,20 +32,13 @@ pub(crate) fn run(command: &mut Command, cwd: &Path, timeout: Duration) -> Resul
         .stderr(log.try_clone()?)
         .spawn()
         .with_context(|| format!("Cannot run {}", command.get_program().to_string_lossy()))?;
+    let _job = crate::gate::Job::new(&child);
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if start.elapsed() > timeout {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                let _ = Command::new("taskkill.exe")
-                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                    .creation_flags(0x08000000)
-                    .output();
-            }
             let _ = child.kill();
             let _ = child.wait();
             bail!("Kiln workload validation timed out");

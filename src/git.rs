@@ -1,11 +1,10 @@
-use crate::{Policy, Resolution, resolve};
+use crate::{Policy, Resolution, cache, resolve};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -76,19 +75,13 @@ pub fn head(repo: &Path, branch: &str) -> Result<String> {
     revision(repo)
 }
 
-fn slot_pools() -> &'static Mutex<HashMap<PathBuf, Vec<bool>>> {
-    static POOLS: OnceLock<Mutex<HashMap<PathBuf, Vec<bool>>>> = OnceLock::new();
-    POOLS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// Exclusive reusable checkout paired 1-to-1 with its own `CARGO_TARGET_DIR`.
 /// Keeps `env!("CARGO_MANIFEST_DIR")` stable across runs while preventing
 /// concurrent workers on the same repo from racing on `.exe` files on Windows.
 pub(crate) struct WorkSlot {
     dir: PathBuf,
     target: PathBuf,
-    key: Option<(PathBuf, usize)>,
-    _temp: Option<TempDir>,
+    _entry: cache::Entry,
 }
 
 impl WorkSlot {
@@ -98,19 +91,6 @@ impl WorkSlot {
 
     pub(crate) fn target_dir(&self) -> &Path {
         &self.target
-    }
-}
-
-impl Drop for WorkSlot {
-    fn drop(&mut self) {
-        if let Some((key, slot)) = self.key.take() {
-            let mut pools = slot_pools().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(in_use) = pools.get_mut(&key)
-                && slot < in_use.len()
-            {
-                in_use[slot] = false;
-            }
-        }
     }
 }
 
@@ -166,18 +146,7 @@ pub(crate) fn worker_target_dir(repo: &Path, slot: usize) -> Option<PathBuf> {
     if !repo.join("Cargo.toml").is_file() {
         return None;
     }
-    let common = git(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .ok()?;
-    let common_path = PathBuf::from(common.trim());
-    if !common_path.is_dir() {
-        return None;
-    }
-    let target = common_path.join(format!("stoke-worker-target-{slot}"));
-    std::fs::create_dir_all(&target).ok()?;
-    Some(target)
+    cache::lend(repo, &format!("work-{slot}")).ok()
 }
 
 pub(crate) fn checkout_slot(repo: &Path, head: &str) -> Result<WorkSlot> {
@@ -186,50 +155,18 @@ pub(crate) fn checkout_slot(repo: &Path, head: &str) -> Result<WorkSlot> {
         "Expected a full commit ID"
     );
     let source = std::path::absolute(repo)?;
-    if let Ok(common) = git(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    ) {
-        let common_path = PathBuf::from(common.trim());
-        if common_path.is_dir()
-            && let Ok(key) = std::fs::canonicalize(&common_path)
-        {
-            let slot_idx = {
-                let mut pools = slot_pools().lock().unwrap_or_else(|e| e.into_inner());
-                let in_use = pools.entry(key.clone()).or_default();
-                if let Some(pos) = in_use.iter().position(|used| !*used) {
-                    in_use[pos] = true;
-                    pos
-                } else {
-                    in_use.push(true);
-                    in_use.len() - 1
-                }
-            };
-            let dir = common_path.join("stoke-work").join(format!("slot-{slot_idx}"));
-            let target = common_path.join(format!("stoke-target-{slot_idx}"));
-            let slot = WorkSlot {
-                dir,
-                target,
-                key: Some((key, slot_idx)),
-                _temp: None,
-            };
-            if reset_slot(&slot.dir, &source, head).is_err() {
-                let _ = std::fs::remove_dir_all(&slot.dir);
-                std::fs::create_dir_all(&slot.dir)?;
-                clone_into(&slot.dir, &source, head)?;
-            }
-            return Ok(slot);
-        }
+    let entry = cache::claim(repo, "check")?;
+    let slot = WorkSlot {
+        dir: entry.dir.join("src"),
+        target: entry.dir.join("target"),
+        _entry: entry,
+    };
+    if reset_slot(&slot.dir, &source, head).is_err() {
+        let _ = std::fs::remove_dir_all(&slot.dir);
+        std::fs::create_dir_all(&slot.dir)?;
+        clone_into(&slot.dir, &source, head)?;
     }
-    let tmp = checkout(repo, head)?;
-    let dir = tmp.path().to_path_buf();
-    let target = dir.join("target");
-    Ok(WorkSlot {
-        dir,
-        target,
-        key: None,
-        _temp: Some(tmp),
-    })
+    Ok(slot)
 }
 
 /// Disallow linked object stores and remove the source remote before handing
@@ -791,6 +728,8 @@ fn checked_output(mut cmd: Command, label: &str, expected: Option<&str>) -> Resu
         .stderr(log.try_clone()?)
         .spawn()
         .with_context(|| format!("starting {label}"))?;
+    // Ends the real build behind Cargo's rustup shim, and what the tests left running.
+    let _job = crate::gate::Job::new(&child);
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -825,15 +764,11 @@ fn checked_output(mut cmd: Command, label: &str, expected: Option<&str>) -> Resu
             };
             return Err(CheckFailed(format!("{label} failed: {}", tail.trim())).into());
         }
-        if start.elapsed() >= Duration::from_secs(600) {
-            // Cargo is a rustup shim. Killing only the shim leaves the real build running.
-            #[cfg(windows)]
-            let _ = command("taskkill.exe", Path::new("."))
-                .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                .output();
+        // Enough for a build from nothing while other programs keep the PC busy.
+        if start.elapsed() >= Duration::from_secs(1800) {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("{label} timed out after 10 minutes");
+            bail!("{label} timed out after 30 minutes");
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -2058,16 +1993,10 @@ mod tests {
         let slot1 = checkout_slot(repo, &base)?;
         assert_ne!(slot0.path(), slot1.path());
         assert_ne!(slot0.target_dir(), slot1.target_dir());
-        assert_eq!(slot0.path().file_name().and_then(|n| n.to_str()), Some("slot-0"));
-        assert_eq!(slot1.path().file_name().and_then(|n| n.to_str()), Some("slot-1"));
-        assert_eq!(
-            slot0.target_dir().file_name().and_then(|n| n.to_str()),
-            Some("stoke-target-0")
-        );
-        assert_eq!(
-            slot1.target_dir().file_name().and_then(|n| n.to_str()),
-            Some("stoke-target-1")
-        );
+        assert!(slot0.path().ends_with("check-0/src"));
+        assert!(slot1.path().ends_with("check-1/src"));
+        assert!(slot0.target_dir().ends_with("check-0/target"));
+        assert!(slot1.target_dir().ends_with("check-1/target"));
         // Dirty slot0 with an untracked file and tracked edit, drop it, and verify clean reuse.
         fs::write(slot0.path().join("junk.tmp"), "dirty")?;
         fs::write(slot0.path().join(LIB), "dirty edit\n")?;
@@ -2092,8 +2021,8 @@ mod tests {
         assert_ne!(t0, t1);
         assert!(t0.is_dir());
         assert!(t1.is_dir());
-        assert_eq!(t0.file_name().and_then(|n| n.to_str()), Some("stoke-worker-target-0"));
-        assert_eq!(t1.file_name().and_then(|n| n.to_str()), Some("stoke-worker-target-1"));
+        assert!(t0.ends_with("work-0"));
+        assert!(t1.ends_with("work-1"));
         let non_rust = tempfile::tempdir()?;
         assert!(worker_target_dir(non_rust.path(), 0).is_none());
         Ok(())

@@ -18,7 +18,7 @@ Give a project a goal like **“Make search work without a mouse.”** Stoke loo
 
 - **Rolling-wave roadmaps:** Define milestone outcomes in [`roadmaps/`](roadmaps/README.md) so Stoke plans one milestone at a time, runs parallel cards across worker slots, and verifies an integration gate before advancing.
 - **Flexible model routing:** Run Claude-only (Sonnet 5.5 + Opus 5.5), or enable Gemini Helium execution with optional Neon escalation on roadmaps alongside Claude planning and Opus review.
-- **Isolated build caches:** Worker slots reuse dedicated checkouts paired 1-to-1 with their own `CARGO_TARGET_DIR` (`stoke-target-0`, `stoke-target-1`, …).
+- **Cleans up after itself:** Old checkouts, branches, builds and leftover programs go away on their own. Unsaved work stays recoverable for 30 days, and the build folders of all projects share [one size limit](docs/guide.md#cleanup).
 - **Media attachments:** Agents can attach screenshots or screen recordings (PNG/JPG/WEBP/GIF/SVG ≤ 4 MB, MP4/WEBM ≤ 25 MB) in `.stoke-attachments/` to show directly on cards without committing them to Git.
 
 ## Quick start

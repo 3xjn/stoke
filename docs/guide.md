@@ -73,7 +73,7 @@ In **Inbox → Board**, add a title and optional details. A card enters **Backlo
 
 Each project runs one card at a time by default. To run two independent cards together, stop Stoke, set `"workers": 2` in that project's entry in `~/.config/stoke/config.projects.json` (or `config.json` for the primary project), then restart. Each implementation uses its own T3 worktree. A card with unmet prerequisites stays in Backlog even when a slot is free. The investigator runs separately. Concurrent agents can use your subscription quota faster.
 
-For multi-milestone work, install a rolling-wave plan from [`roadmaps/`](../roadmaps/README.md) with `stoke backlog roadmap`. The Board displays milestone progress above the columns (`Milestone X of Y`, segmented bars, `M0`…`Mn` pills, and optional Neon escalation usage). Worker verification and planning reuse checkout slots paired 1-to-1 with persistent `CARGO_TARGET_DIR` directories (`stoke-target-0`, `stoke-target-1`, …) so Cargo keeps incremental caches warm per slot.
+For multi-milestone work, install a rolling-wave plan from [`roadmaps/`](../roadmaps/README.md) with `stoke backlog roadmap`. The Board displays milestone progress above the columns (`Milestone X of Y`, segmented bars, `M0`…`Mn` pills, and optional Neon escalation usage). Worker verification and planning reuse checkouts that each have their own build folder in the [shared cache](#cleanup).
 
 Tasks that produce a visual demo (rendered frame, screenshot, chart, or diagram) can save one PNG, JPG, WEBP, or SVG file (up to 2 MB) to `.stoke-preview/preview.<ext>` in the worktree root with an optional one-line `.stoke-preview/caption.txt`. Stoke renders thumbnails on Board cards and in the **Recent demos** strip, and excludes `.stoke-preview/` from Git.
 
@@ -132,11 +132,22 @@ Stoke takes only the selected changes and applies them to the GitHub branch in a
 
 Use `--exclude path` to omit a file, `--amend followup.patch` to correct only selected files, `--test tests/example.rs=local-test.rs` to supply a new test, or `--evidence "Observed result"` to record observations for review. These are optional. Excluded files stay local. A conflict or a failed check stops publication. Select only changes suitable for the project's providers and GitHub destination.
 
-## Build cache cleanup
+## Cleanup
 
-On startup and every 30 minutes, Stoke checks linked T3 worktrees on its own run branches. After two hours of inactivity it clears Cargo's ignored debug and release intermediates (deps, build, incremental and .fingerprint). It keeps the checkout, top-level binaries and reports outside those directories. A later build may take longer.
+Stoke deletes what its runs leave behind. It also does this while discovery is paused.
 
-Pending runs, locked worktrees, busy Cargo profiles and profiles containing tracked files are skipped. Cleanup runs locally even when discovery is paused. The worker log records how many profiles were cleaned.
+- **Checkouts:** Every run gets its own T3 worktree. Once an hour, Stoke deletes those that no open card needs, together with their branches. An open card needs the checkout of its newest run. Of those, only the files that Git ignores go. A checkout that was used within the last day, is locked, or has a file open stays as it is.
+- **Unsaved files:** Whatever was in a deleted checkout stays for 30 days as a hidden commit, except for ignored files. `<id>` is the end of the run's branch `stoke/run-<id>`.
+
+  ```powershell
+  git for-each-ref refs/stoke/saved
+  git worktree add ../rescued refs/stoke/saved/<id>
+  ```
+
+- **Builds:** The builds of all projects share `~/.cache/stoke`. Above 60 GB, the folder that has been unused the longest goes first. For another limit, set `"cache_gb"` in `~/.config/stoke/config.json`. The next build in a deleted folder starts from nothing.
+- **Programs:** On Windows, a check or review ends together with everything it started, also when Stoke crashes. Its temporary files go after a day.
+
+`stoke cleanup` lists what would be deleted now. The worker log says what was.
 
 ## Controls
 

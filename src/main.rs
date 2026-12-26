@@ -1,6 +1,7 @@
 mod adopt;
 mod agents;
 mod board;
+mod cache;
 mod checkpoint;
 mod cleanup;
 mod engine;
@@ -83,6 +84,8 @@ enum Action {
     Adopt(adopt::Input),
     /// Print current activity as JSON.
     Status,
+    /// List the leftovers of all projects that the service deletes by itself. Deletes nothing.
+    Cleanup,
     /// Queue a local finding, even when the worker is offline.
     ReportIssue(reports::Input),
     /// Manage a project's Stoke board.
@@ -223,6 +226,17 @@ impl Db {
         }
     }
 
+    /// Whether the checkout on this branch still has a run, or the newest attempt of an open card.
+    /// Every attempt starts in a checkout of its own, with the patch that the card keeps.
+    fn needs(&self, branch: &str) -> bool {
+        self.items.iter().any(|i| {
+            let newest = i.order["branches"].as_array().and_then(|all| all.last());
+            i.pending.as_ref().is_some_and(|t| t.branch == branch)
+                || !matches!(i.stage, Stage::Archived | Stage::Applied | Stage::Clear)
+                    && newest.is_some_and(|b| b == branch)
+        })
+    }
+
     fn active_for(&self, id: &str) -> Option<&V> {
         self.active.iter().find(|a| a["id"] == id)
     }
@@ -344,11 +358,6 @@ impl Item {
             fields.remove("brief");
             fields.remove("measurement");
         }
-    }
-    fn ran_on(&self, branch: &str) -> bool {
-        self.order["branches"]
-            .as_array()
-            .is_some_and(|all| all.iter().any(|b| b == branch))
     }
     fn approved_base(&self) -> &str {
         if self.stage == Stage::Apply {
@@ -478,12 +487,7 @@ fn main() -> Result<()> {
     }
     let args = Args::parse_from(argv);
     let path = args.config.unwrap_or_else(|| {
-        PathBuf::from(
-            std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .unwrap_or_default(),
-        )
-        .join(".config/stoke/config.json")
+        gate::home().join(".config/stoke/config.json")
     });
     match args.command {
         Action::Setup { dest } => return setup::install(&path, &dest),
@@ -503,6 +507,9 @@ fn main() -> Result<()> {
     }
     if matches!(args.command, Action::Serve) {
         return hub.serve();
+    }
+    if matches!(args.command, Action::Cleanup) {
+        return cleanup::list(hub.all(), hub.cache_limit);
     }
     if matches!(args.command, Action::Drain) {
         fs::write(hub.drain(), "")?;
