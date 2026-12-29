@@ -359,7 +359,7 @@ index 00000000..1526d1aa
 +  process.exitCode = 1;
 +}
 diff --git a/apps/web/src/components/Sidebar.browser.test.tsx b/apps/web/src/components/Sidebar.browser.test.tsx
-index 25f498b9..2cf3db04 100644
+index 25f498b9..feff70d5 100644
 --- a/apps/web/src/components/Sidebar.browser.test.tsx
 +++ b/apps/web/src/components/Sidebar.browser.test.tsx
 @@ -752,6 +752,7 @@ describe("sidebar settled pagination", () => {
@@ -416,7 +416,7 @@ index 25f498b9..2cf3db04 100644
          ("reserved" in row ? row.reserved : heights)[index],
        );
        expect(overflowingParts(card), state).toEqual([]);
-@@ -1158,6 +1166,27 @@ describe("sidebar thread card layout", () => {
+@@ -1158,6 +1166,29 @@ describe("sidebar thread card layout", () => {
          const inlineTime = card.querySelector(":scope > div:first-child > .tabular-nums");
          expect(inlineTime, `${state}: time outside the status slot`).toBeNull();
        }
@@ -435,7 +435,9 @@ index 25f498b9..2cf3db04 100644
 +          }
 +          expect(card.textContent).not.toContain("No project");
 +          expect(card.textContent).not.toContain("?");
-+          expect(card.querySelector(".contents > span:first-child")?.childElementCount).toBe(0);
++          expect(
++            card.querySelector(".contents > span:first-child > .lucide-message-square-dashed"),
++          ).not.toBeNull();
 +        } else if (state === "working") expect(card.textContent).toContain("web");
 +        await userEvent.hover(card);
 +        expect(overflowingParts(card), `${state} hovered`).toEqual([]);
@@ -444,7 +446,7 @@ index 25f498b9..2cf3db04 100644
        if (state === "working") {
          // The status takes the time's place: on its line, or the top line when the time is hidden.
          const timeLine =
-@@ -1192,6 +1221,12 @@ describe("sidebar thread card layout", () => {
+@@ -1192,6 +1223,12 @@ describe("sidebar thread card layout", () => {
        await userEvent.hover(card);
        expect(overflowingParts(card), `${state} hovered`).toEqual([]);
      }
@@ -457,7 +459,7 @@ index 25f498b9..2cf3db04 100644
    });
  
    it("shows the running subagents badge on a Working thread with no pending background tasks", async () => {
-@@ -1288,10 +1323,12 @@ describe("sidebar thread card layout", () => {
+@@ -1288,10 +1325,12 @@ describe("sidebar thread card layout", () => {
        '[data-thread-item$="thread-working-solo"]',
      )!;
  
@@ -549,9 +551,18 @@ index 210c56e4..f5c549b7 100644
                renderInsights
                previewMarkdownFences
 diff --git a/apps/web/src/components/sidebar/SidebarDraftBlock.tsx b/apps/web/src/components/sidebar/SidebarDraftBlock.tsx
-index c4b360f0..b0154d38 100644
+index c4b360f0..4d9262b7 100644
 --- a/apps/web/src/components/sidebar/SidebarDraftBlock.tsx
 +++ b/apps/web/src/components/sidebar/SidebarDraftBlock.tsx
+@@ -5,7 +5,7 @@ import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitation
+ import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+ import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
+ import { T, useGT, useMessages, plural, part } from "gt-react";
+-import { SquarePenIcon, XIcon } from "lucide-react";
++import { MessageSquareDashedIcon, SquarePenIcon, XIcon } from "lucide-react";
+ import {
+   memo,
+   useState,
 @@ -37,7 +37,11 @@ import {
    sidebarCardHeightRem,
  } from "./SidebarThreadRow";
@@ -575,7 +586,7 @@ index c4b360f0..b0154d38 100644
    onNavigate: (draftId: DraftId) => void;
    onDiscard: (draftId: DraftId) => void;
    onContextMenu: (
-@@ -209,25 +214,90 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
+@@ -209,25 +214,92 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
      event.stopPropagation();
      onDiscard(draftId);
    };
@@ -631,7 +642,9 @@ index c4b360f0..b0154d38 100644
 +                fallbackProjects={props.projectIconFallbacks}
 +                className="size-4.5"
 +              />
-+            ) : null}
++            ) : (
++              <MessageSquareDashedIcon aria-hidden className="size-4 text-icon-muted" />
++            )}
 +          </span>
 +          <span className="flex min-w-0 flex-1 flex-col">
 +            <span className="flex min-w-0 items-center gap-1.5">
@@ -683,7 +696,7 @@ index c4b360f0..b0154d38 100644
          <div
            className="relative z-10 h-(--sidebar-card-height) px-(--sidebar-row-content-inset) py-(--sidebar-content-inset)"
            style={{ "--sidebar-card-height": props.cardHeight } as CSSProperties}
-@@ -253,23 +323,7 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
+@@ -253,23 +325,7 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
                  props.jumpLabel && JUMP_HINT_SLOT_CLASS_NAME,
                )}
              >
@@ -708,7 +721,7 @@ index c4b360f0..b0154d38 100644
                {props.jumpLabel ? <JumpHintBadge label={props.jumpLabel} /> : null}
              </span>
            </div>
-@@ -375,22 +429,28 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
+@@ -375,22 +431,28 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
    if (drafts.length === 0) {
      return null;
    }
@@ -741,10 +754,18 @@ index c4b360f0..b0154d38 100644
              jumpLabel={props.jumpLabelByDraftId?.get(draftId) ?? null}
              cardHeight={cardHeight}
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-index 7e908ea5..bfffe4f0 100644
+index 7e908ea5..45fb1570 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-@@ -147,6 +147,7 @@ import {
+@@ -54,6 +54,7 @@ import {
+   FolderGit2Icon,
+   GitBranchIcon,
+   MessageCircleQuestionIcon,
++  MessageSquareDashedIcon,
+   PinIcon,
+   PinOffIcon,
+   ShieldQuestionIcon,
+@@ -147,6 +148,7 @@ import {
  } from "./SidebarThreadHostPressure";
  import { MiddleTruncate } from "../ui/middle-truncate";
  import {
@@ -752,7 +773,7 @@ index 7e908ea5..bfffe4f0 100644
    resolveSidebarRowLines,
    sidebarRowItemFlexClassName,
    type SidebarRowItemId,
-@@ -318,6 +319,7 @@ function SidebarThreadTooltip({
+@@ -318,6 +320,7 @@ function SidebarThreadTooltip({
    branchMismatch,
    terminalStatus,
    terminalProcessCount,
@@ -760,7 +781,7 @@ index 7e908ea5..bfffe4f0 100644
  }: {
    thread: SidebarThreadSummary;
    project: ProjectFaviconProject | null;
-@@ -336,6 +338,8 @@ function SidebarThreadTooltip({
+@@ -336,6 +339,8 @@ function SidebarThreadTooltip({
    } | null;
    terminalStatus: TerminalStatusIndicator | null;
    terminalProcessCount: number;
@@ -769,7 +790,7 @@ index 7e908ea5..bfffe4f0 100644
  }) {
    const driverKind = providerEntry?.driverKind ?? null;
    const worktreePath = thread.worktreePath?.trim();
-@@ -361,6 +365,7 @@ function SidebarThreadTooltip({
+@@ -361,6 +366,7 @@ function SidebarThreadTooltip({
            ) : null
          }
        >
@@ -777,7 +798,7 @@ index 7e908ea5..bfffe4f0 100644
          {projectDisplayName ? (
            <div className="flex min-w-0 items-center gap-2">
              {project ? (
-@@ -424,7 +429,7 @@ function SidebarThreadTooltip({
+@@ -424,7 +430,7 @@ function SidebarThreadTooltip({
                iconClassName="size-3 shrink-0 opacity-60"
              />
              <div className="min-w-0 truncate text-foreground/75">
@@ -786,7 +807,7 @@ index 7e908ea5..bfffe4f0 100644
                  ? `${modelLabel} · ${providerEntry.displayName}`
                  : modelLabel}
              </div>
-@@ -674,6 +679,19 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className:
+@@ -674,6 +680,19 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className:
    return <Icon aria-hidden className={cn("shrink-0", props.className)} />;
  }
  
@@ -806,7 +827,7 @@ index 7e908ea5..bfffe4f0 100644
  type SidebarThreadRowProps = {
    thread: SidebarThreadSummary;
    // "folder" is a one-line row inside a boring sidebar project folder;
-@@ -1030,12 +1048,75 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1030,12 +1049,75 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
      : formatModelSlugName(thread.modelSelection.model);
  
    const projectIconFallbacks = props.projectIconFallbacks ?? [];
@@ -884,7 +905,7 @@ index 7e908ea5..bfffe4f0 100644
        environmentLabel={props.environmentLabel}
        environmentMachine={props.environmentMachine}
        providerEntry={providerEntry}
-@@ -1046,6 +1127,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1046,6 +1128,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
        branchMismatch={branchMismatch}
        terminalStatus={terminalStatus}
        terminalProcessCount={terminalProcessCount}
@@ -892,7 +913,7 @@ index 7e908ea5..bfffe4f0 100644
      />
    );
  
-@@ -1235,7 +1317,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1235,7 +1318,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
    const accessibility = resolveSidebarRowAccessibility({
      title: thread.title,
      statusLabel: pendingSync ? gt`Pending` : (topStatus?.label ?? null),
@@ -901,7 +922,7 @@ index 7e908ea5..bfffe4f0 100644
      isActive: props.isActive,
    });
  
-@@ -1484,14 +1566,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1484,14 +1567,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
      />
    );
    const activityTime = <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />;
@@ -916,7 +937,7 @@ index 7e908ea5..bfffe4f0 100644
    const subagentsBadge =
      runningSubagents > 0 ? (
        <SharedTooltipTrigger
-@@ -1566,14 +1640,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1566,14 +1641,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
        case "projectIcon":
          return projectFavicon;
        case "projectName":
@@ -933,7 +954,7 @@ index 7e908ea5..bfffe4f0 100644
            </span>
          ) : null;
        case "environment":
-@@ -1760,26 +1834,113 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1760,26 +1835,113 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
    })}rem`;
    const shows = (id: SidebarRowItemId) => !props.layout.hidden.some((token) => token.id === id);
  
@@ -1058,7 +1079,7 @@ index 7e908ea5..bfffe4f0 100644
      return (
        <li
          data-thread-item={threadKey}
-@@ -1831,7 +1992,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1831,7 +1993,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                    ? "sidebar-row-outline"
                    : inFolder
                      ? "sidebar-row-folder"
@@ -1069,7 +1090,7 @@ index 7e908ea5..bfffe4f0 100644
                }
                aria-busy={isRegeneratingTitle || undefined}
                className={cn(
-@@ -1839,7 +2002,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1839,7 +2003,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                  outline && skipOffscreenClassName,
                  multiline
                    ? "flex flex-col justify-center px-2.5 py-1.5"
@@ -1078,7 +1099,7 @@ index 7e908ea5..bfffe4f0 100644
                  // Lines titles up with the folder name, past its chevron and icon.
                  outline ? "ps-3" : inFolder && "ps-9",
                )}
-@@ -1855,7 +2018,23 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1855,7 +2019,25 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
          >
            {/* `contents` keeps one-line rows a single flex row. */}
            <div className={multiline ? "flex h-6 min-w-0 items-center gap-2.5" : "contents"}>
@@ -1097,13 +1118,15 @@ index 7e908ea5..bfffe4f0 100644
 +                    fallbackProjects={projectIconFallbacks}
 +                    className="size-4.5"
 +                  />
-+                ) : null}
++                ) : (
++                  <MessageSquareDashedIcon aria-hidden className="size-4 text-icon-muted" />
++                )}
 +              </span>
 +            ) : inFolder ? null : (
                <span
                  className={cn(
                    "flex shrink-0 items-center transition-opacity",
-@@ -1872,10 +2051,37 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1872,10 +2054,37 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                  ) : null}
                </span>
              )}
@@ -1145,7 +1168,7 @@ index 7e908ea5..bfffe4f0 100644
                // The title keeps most of the line: a long machine name truncates first.
                <span className="flex max-w-[40%] min-w-0 items-center gap-1.5">
                  {titleLineItems}
-@@ -1885,8 +2091,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1885,8 +2094,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
              ) : null}
              {pinIndicator}
              {hostPressureIcon}
@@ -1156,7 +1179,7 @@ index 7e908ea5..bfffe4f0 100644
              {isRegeneratingTitle ? (
                <span role="status" className="sr-only">
                  <T>Regenerating title</T>
-@@ -1898,7 +2104,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1898,7 +2107,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                <span
                  className={cn(
                    "relative ml-auto flex h-6 shrink-0 items-center justify-end",
@@ -1165,7 +1188,7 @@ index 7e908ea5..bfffe4f0 100644
                    props.sweepAction !== null && "hidden",
                    jumpHintLabel && JUMP_HINT_SLOT_CLASS_NAME,
                  )}
-@@ -1909,7 +2115,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1909,7 +2118,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                      !isWoke && "group-any-hover/sidebar-row:opacity-0",
                      // Snooze and Settle are wider than the time, so they take its place instead of
                      // covering the title. Hidden, it must not take their clicks.
@@ -1175,7 +1198,7 @@ index 7e908ea5..bfffe4f0 100644
                        !isWoke &&
                        "group-any-hover/sidebar-row:pointer-events-none group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0",
                      // The open menu takes the row's hover, so it holds the label where hover put it.
-@@ -1917,7 +2124,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1917,7 +2127,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                      snoozeMenuOpen && !isWoke && "pointer-events-none absolute right-0 opacity-0",
                    )}
                  >
@@ -1188,7 +1211,7 @@ index 7e908ea5..bfffe4f0 100644
                      <span className="text-xs">
                        <PendingSyncLabel />
                      </span>
-@@ -1927,7 +2138,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1927,7 +2141,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                        <AlarmClockIcon aria-hidden className="size-3" />
                        {props.snoozeWakeLabelText}
                      </span>
@@ -1197,7 +1220,7 @@ index 7e908ea5..bfffe4f0 100644
                      <SharedTooltipTrigger
                        holdPositionOnExit
                        render={
-@@ -1938,7 +2149,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1938,7 +2152,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                            className="inline-flex cursor-pointer items-center gap-1 rounded-sm text-xs font-medium text-warning-foreground outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                          >
                            <AlarmClockIcon aria-hidden className="size-3" />
@@ -1206,7 +1229,7 @@ index 7e908ea5..bfffe4f0 100644
                              <T context="thread status: woke from snooze">Woke</T>
                            </span>
                          </button>
-@@ -1973,6 +2184,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1973,6 +2187,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                      </span>
                    )}
                  </span>
@@ -1214,7 +1237,7 @@ index 7e908ea5..bfffe4f0 100644
                  {variantAction === "unsnooze" ? (
                    !props.snoozeSupported ? null : (
                      <button
-@@ -2181,25 +2393,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -2181,25 +2396,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                        snoozeMenuOpen && "pointer-events-auto static opacity-100",
                      )}
                    >
