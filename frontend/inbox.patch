@@ -2018,10 +2018,10 @@ index 00000000..5566570f
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
 new file mode 100644
-index 00000000..113a2c95
+index 00000000..42a48894
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,2363 @@
+@@ -0,0 +1,2373 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -2074,6 +2074,7 @@ index 00000000..113a2c95
 +  CircleAlertIcon,
 +  CircleIcon,
 +  Columns2Icon,
++  FolderIcon,
 +  GitCommitHorizontalIcon,
 +  MessagesSquareIcon,
 +  PauseIcon,
@@ -2885,6 +2886,15 @@ index 00000000..113a2c95
 +        </ul>
 +      ) : null}
 +    </div>
++  );
++}
++
++function AllProjectsLabel() {
++  return (
++    <>
++      <FolderIcon aria-hidden className="size-3.5 shrink-0 text-icon-muted" />
++      <T>All projects</T>
++    </>
 +  );
 +}
 +
@@ -4183,13 +4193,13 @@ index 00000000..113a2c95
 +                    <span className="max-w-36 truncate">{projectName(selected)}</span>
 +                  </>
 +                ) : (
-+                  <T>All projects</T>
++                  <AllProjectsLabel />
 +                )}
 +                <ChevronDownIcon />
 +              </MenuTrigger>
 +              <MenuPopup align="start">
 +                <MenuItem onClick={() => setFilter("")}>
-+                  <T>All projects</T>
++                  <AllProjectsLabel />
 +                </MenuItem>
 +                <MenuSeparator />
 +                {projects.map((p) => (
