@@ -1,12 +1,16 @@
 mod adopt;
 mod agents;
 mod board;
+mod cache;
 mod checkpoint;
 mod cleanup;
 mod engine;
+mod gate;
 mod git;
 mod game;
+mod health;
 mod lean;
+mod probe;
 mod project;
 mod publish;
 mod reconcile;
@@ -80,6 +84,8 @@ enum Action {
     Adopt(adopt::Input),
     /// Print current activity as JSON.
     Status,
+    /// List the leftovers of all projects that the service deletes by itself. Deletes nothing.
+    Cleanup,
     /// Queue a local finding, even when the worker is offline.
     ReportIssue(reports::Input),
     /// Manage a project's Stoke board.
@@ -109,10 +115,15 @@ struct Config {
     workers: usize,
     #[serde(default)]
     gemini_discovery: bool,
+    /// Turn off to work only on filed cards. Existing scan cards are held, not removed.
+    #[serde(default = "default_discovery", skip_serializing_if = "Clone::clone")]
+    discovery: bool,
     #[serde(default)]
     helium_execution: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     game_benchmark: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_probe: Option<probe::ProbeCmd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_pr: Option<String>,
     #[serde(default)]
@@ -126,6 +137,9 @@ struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     path_prepend: Vec<String>,
     state: PathBuf,
+}
+fn default_discovery() -> bool {
+    true
 }
 fn default_workers() -> usize {
     1
@@ -177,6 +191,8 @@ struct Db {
     active: Vec<V>,
     #[serde(skip)]
     scouting: Option<V>,
+    #[serde(skip)]
+    hold_scans: bool,
     #[serde(default)]
     discovery_error: String,
     #[serde(default)]
@@ -187,6 +203,10 @@ struct Db {
     scans: u64,
     #[serde(default)]
     recheck_next: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    main: Option<health::Health>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probe: Option<probe::State>,
 }
 impl Db {
     fn cooling_down(&self, now: DateTime<Utc>) -> bool {
@@ -204,6 +224,17 @@ impl Db {
             self.execution_cooldown = Some(until);
             eprintln!("{now} {} repeated missing T3 results. Delaying new runs until {until}", self.repository.display());
         }
+    }
+
+    /// Whether the checkout on this branch still has a run, or the newest attempt of an open card.
+    /// Every attempt starts in a checkout of its own, with the patch that the card keeps.
+    fn needs(&self, branch: &str) -> bool {
+        self.items.iter().any(|i| {
+            let newest = i.order["branches"].as_array().and_then(|all| all.last());
+            i.pending.as_ref().is_some_and(|t| t.branch == branch)
+                || !matches!(i.stage, Stage::Archived | Stage::Applied | Stage::Clear)
+                    && newest.is_some_and(|b| b == branch)
+        })
     }
 
     fn active_for(&self, id: &str) -> Option<&V> {
@@ -456,12 +487,7 @@ fn main() -> Result<()> {
     }
     let args = Args::parse_from(argv);
     let path = args.config.unwrap_or_else(|| {
-        PathBuf::from(
-            std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .unwrap_or_default(),
-        )
-        .join(".config/stoke/config.json")
+        gate::home().join(".config/stoke/config.json")
     });
     match args.command {
         Action::Setup { dest } => return setup::install(&path, &dest),
@@ -481,6 +507,9 @@ fn main() -> Result<()> {
     }
     if matches!(args.command, Action::Serve) {
         return hub.serve();
+    }
+    if matches!(args.command, Action::Cleanup) {
+        return cleanup::list(hub.all(), hub.cache_limit);
     }
     if matches!(args.command, Action::Drain) {
         fs::write(hub.drain(), "")?;
@@ -598,6 +627,7 @@ impl Worker {
         let lock = cfg.lock()?;
         let mut db = cfg.read()?;
         db.active.clear();
+        db.hold_scans = !cfg.discovery;
         for item in &mut db.items {
             if item.order["pullRequest"]["status"] == "publishing" {
                 item.order.as_object_mut().unwrap().remove("pullRequest");
@@ -661,6 +691,21 @@ impl Worker {
                             std::thread::sleep(Duration::from_secs(10));
                         }
                         std::thread::sleep(Duration::from_secs(2));
+                    }
+                });
+                scope.spawn(|| {
+                    while running() {
+                        if let Err(e) = health::poll(&c, &d) {
+                            eprintln!("{} branch check: {e:#}", Utc::now());
+                        }
+                        if let Err(e) = probe::poll(&c, &d) {
+                            eprintln!("{} local probe: {e:#}", Utc::now());
+                        }
+                        for _ in 0..30 {
+                            if running() {
+                                std::thread::sleep(Duration::from_secs(1));
+                            }
+                        }
                     }
                 });
                 while running() {

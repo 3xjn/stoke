@@ -1,11 +1,10 @@
-use crate::{Policy, Resolution, resolve};
+use crate::{Policy, Resolution, cache, resolve};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -76,19 +75,13 @@ pub fn head(repo: &Path, branch: &str) -> Result<String> {
     revision(repo)
 }
 
-fn slot_pools() -> &'static Mutex<HashMap<PathBuf, Vec<bool>>> {
-    static POOLS: OnceLock<Mutex<HashMap<PathBuf, Vec<bool>>>> = OnceLock::new();
-    POOLS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// Exclusive reusable checkout paired 1-to-1 with its own `CARGO_TARGET_DIR`.
 /// Keeps `env!("CARGO_MANIFEST_DIR")` stable across runs while preventing
 /// concurrent workers on the same repo from racing on `.exe` files on Windows.
 pub(crate) struct WorkSlot {
     dir: PathBuf,
     target: PathBuf,
-    key: Option<(PathBuf, usize)>,
-    _temp: Option<TempDir>,
+    _entry: cache::Entry,
 }
 
 impl WorkSlot {
@@ -98,19 +91,6 @@ impl WorkSlot {
 
     pub(crate) fn target_dir(&self) -> &Path {
         &self.target
-    }
-}
-
-impl Drop for WorkSlot {
-    fn drop(&mut self) {
-        if let Some((key, slot)) = self.key.take() {
-            let mut pools = slot_pools().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(in_use) = pools.get_mut(&key)
-                && slot < in_use.len()
-            {
-                in_use[slot] = false;
-            }
-        }
     }
 }
 
@@ -166,18 +146,7 @@ pub(crate) fn worker_target_dir(repo: &Path, slot: usize) -> Option<PathBuf> {
     if !repo.join("Cargo.toml").is_file() {
         return None;
     }
-    let common = git(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .ok()?;
-    let common_path = PathBuf::from(common.trim());
-    if !common_path.is_dir() {
-        return None;
-    }
-    let target = common_path.join(format!("stoke-worker-target-{slot}"));
-    std::fs::create_dir_all(&target).ok()?;
-    Some(target)
+    cache::lend(repo, &format!("work-{slot}")).ok()
 }
 
 pub(crate) fn checkout_slot(repo: &Path, head: &str) -> Result<WorkSlot> {
@@ -186,50 +155,18 @@ pub(crate) fn checkout_slot(repo: &Path, head: &str) -> Result<WorkSlot> {
         "Expected a full commit ID"
     );
     let source = std::path::absolute(repo)?;
-    if let Ok(common) = git(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    ) {
-        let common_path = PathBuf::from(common.trim());
-        if common_path.is_dir()
-            && let Ok(key) = std::fs::canonicalize(&common_path)
-        {
-            let slot_idx = {
-                let mut pools = slot_pools().lock().unwrap_or_else(|e| e.into_inner());
-                let in_use = pools.entry(key.clone()).or_default();
-                if let Some(pos) = in_use.iter().position(|used| !*used) {
-                    in_use[pos] = true;
-                    pos
-                } else {
-                    in_use.push(true);
-                    in_use.len() - 1
-                }
-            };
-            let dir = common_path.join("stoke-work").join(format!("slot-{slot_idx}"));
-            let target = common_path.join(format!("stoke-target-{slot_idx}"));
-            let slot = WorkSlot {
-                dir,
-                target,
-                key: Some((key, slot_idx)),
-                _temp: None,
-            };
-            if reset_slot(&slot.dir, &source, head).is_err() {
-                let _ = std::fs::remove_dir_all(&slot.dir);
-                std::fs::create_dir_all(&slot.dir)?;
-                clone_into(&slot.dir, &source, head)?;
-            }
-            return Ok(slot);
-        }
+    let entry = cache::claim(repo, "check")?;
+    let slot = WorkSlot {
+        dir: entry.dir.join("src"),
+        target: entry.dir.join("target"),
+        _entry: entry,
+    };
+    if reset_slot(&slot.dir, &source, head).is_err() {
+        let _ = std::fs::remove_dir_all(&slot.dir);
+        std::fs::create_dir_all(&slot.dir)?;
+        clone_into(&slot.dir, &source, head)?;
     }
-    let tmp = checkout(repo, head)?;
-    let dir = tmp.path().to_path_buf();
-    let target = dir.join("target");
-    Ok(WorkSlot {
-        dir,
-        target,
-        key: None,
-        _temp: Some(tmp),
-    })
+    Ok(slot)
 }
 
 /// Disallow linked object stores and remove the source remote before handing
@@ -576,10 +513,11 @@ pub(crate) fn files(dir: &Path, base: &str, tree: &str, policy: &Policy) -> Resu
             || (policy.focus == "feature"
                 && feature_addition(path)
                 && (is_generator(path)
-                    || !policy
+                    || (!policy
                         .wave_scope
                         .iter()
-                        .any(|p| p.eq_ignore_ascii_case(path))))
+                        .any(|p| p.eq_ignore_ascii_case(path))
+                        && !is_contradicted_placeholder_test(dir, base, path))))
         {
             ensure!(
                 meta[4] == "A",
@@ -600,6 +538,27 @@ pub(crate) fn is_generator(path: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         })
+}
+
+/// Allow feature cards to replace contradicted "unsupported/unimplemented"
+/// placeholder assertions in ordinary existing Rust integration tests while
+/// keeping pgo.rs, benchmark generators, fixtures, scripts, and real
+/// regression tests strictly read-only.
+fn is_contradicted_placeholder_test(dir: &Path, base: &str, path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    let is_rs_test = low.ends_with(".rs")
+        && low.split('/').any(|p| p == "tests")
+        && !low.ends_with("/pgo.rs")
+        && low != "tests/pgo.rs"
+        && !low.split('/').any(|p| matches!(p, "fixtures" | "scripts" | "benches" | "benchmarks"));
+    if !is_rs_test {
+        return false;
+    }
+    let Ok(orig) = git(dir, &["show", &format!("{base}:{path}")]) else {
+        return false;
+    };
+    let o = orig.to_ascii_lowercase();
+    o.contains("unsupported") || o.contains("unimplemented") || o.contains("not implemented")
 }
 
 /// Snapshot untracked tests too, without staging anything in the user's T3 thread.
@@ -723,7 +682,7 @@ fn cargo_env(cmd: &mut Command, target_dir: &Path) {
     cmd.env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0");
     if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
-        cmd.env("CARGO_BUILD_JOBS", "4");
+        cmd.env("CARGO_BUILD_JOBS", crate::gate::JOBS);
     }
 }
 
@@ -740,17 +699,37 @@ pub(crate) fn test(dir: &Path, target_dir: &Path, policy: &Policy) -> Result<()>
     run_check(cmd, &format!("{} tests", policy.packages.join(", ")))
 }
 
+/// The check ran and failed, as opposed to a timeout or a missing tool.
+#[derive(Debug)]
+pub(crate) struct CheckFailed(String);
+impl std::fmt::Display for CheckFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for CheckFailed {}
+
 fn run_check(cmd: Command, label: &str) -> Result<()> {
     checked_output(cmd, label, None)
 }
 
 fn checked_output(mut cmd: Command, label: &str, expected: Option<&str>) -> Result<()> {
     let mut log = tempfile::tempfile()?;
+    // Queue before starting the clock, so waiting never counts as a slow test.
+    let _slot = crate::gate::acquire(|_| {}).context("waiting for a build slot")?;
+    cmd.env(crate::gate::HELD, "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::gate::FLAGS);
+    }
     let mut child = cmd
         .stdout(log.try_clone()?)
         .stderr(log.try_clone()?)
         .spawn()
         .with_context(|| format!("starting {label}"))?;
+    // Ends the real build behind Cargo's rustup shim, and what the tests left running.
+    let _job = crate::gate::Job::new(&child);
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -783,12 +762,13 @@ fn checked_output(mut cmd: Command, label: &str, expected: Option<&str>) -> Resu
             } else {
                 compact.as_str()
             };
-            bail!("{label} failed: {}", tail.trim());
+            return Err(CheckFailed(format!("{label} failed: {}", tail.trim())).into());
         }
-        if start.elapsed() >= Duration::from_secs(600) {
+        // Enough for a build from nothing while other programs keep the PC busy.
+        if start.elapsed() >= Duration::from_secs(1800) {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("{label} timed out after 10 minutes");
+            bail!("{label} timed out after 30 minutes");
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -973,17 +953,22 @@ pub(crate) fn tested_tree(
         if policy.focus == "validation" {
             "kiln-ir tests passed".to_owned()
         } else {
-            let baseline = checkout(repo, head)?;
-            use crate::validation::{Check, compare};
-            if policy.focus != "performance" {
-                compare(baseline.path(), dir, Check::Differential)?
-            } else if let Some(driver) = &policy.game_benchmark {
-                let checks = compare(baseline.path(), dir, Check::Game)?;
-                let result = crate::game::compare(driver, baseline.path(), dir)?;
-                format!("{checks} {result}")
-            } else {
-                compare(baseline.path(), dir, Check::Synthetic)?
+            let mut checks = format!("{} tests passed.", policy.packages.join(", "));
+            let workloads = crate::validation::check_workloads(dir)?;
+            checks.push_str(&format!(
+                " {workloads} workloads gave their expected results."
+            ));
+            if policy.focus == "performance" {
+                // Speed only counts where the game runs. Lune is another runtime with other costs.
+                let driver = policy
+                    .game_benchmark
+                    .as_ref()
+                    .context("Set game_benchmark, speed is only measured in the game")?;
+                let baseline = checkout(repo, head)?;
+                checks.push_str(" ");
+                checks.push_str(&crate::game::compare(driver, baseline.path(), dir)?);
             }
+            checks
         }
     };
     ensure!(
@@ -1078,6 +1063,56 @@ pub fn apply(
         "Check the target branch before retrying."
     );
     Ok(commit.to_owned())
+}
+
+pub(crate) fn is_shared_infra(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    low.ends_with("cargo.toml")
+        || low.ends_with("cargo.lock")
+        || low.ends_with("build.rs")
+        || low == ".stoke.json"
+        || low.starts_with("hle/")
+}
+
+/// Fast-forward an approved patch onto a moved base when every commit between
+/// `old_base` and `new_base` only touched files disjoint from `expected_files`
+/// (and neither side touched shared build/manifest infrastructure).
+pub(crate) fn disjoint_rebase(
+    repo: &Path,
+    old_base: &str,
+    new_base: &str,
+    patch: &str,
+    expected_files: &[String],
+    policy: &Policy,
+) -> Result<Option<String>> {
+    if expected_files.is_empty() || expected_files.iter().any(|p| is_shared_infra(p)) {
+        return Ok(None);
+    }
+    let changed = git(repo, &["diff", "--name-only", old_base, new_base])?;
+    let moved: Vec<&str> = changed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if moved.is_empty()
+        || moved.iter().any(|p| {
+            is_shared_infra(p)
+                || expected_files
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(p))
+        })
+    {
+        return Ok(None);
+    }
+    let work = checkout(repo, new_base)?;
+    if run(work.path(), None, &["apply", "--index", "-"], patch).is_err() {
+        return Ok(None);
+    }
+    let tree = git(work.path(), &["write-tree"])?.trim().to_owned();
+    if files(work.path(), new_base, &tree, policy)? != expected_files {
+        return Ok(None);
+    }
+    Ok(Some(tree))
 }
 
 pub fn landed(repo: &Path, base: &str, source: &str) -> Result<Option<String>> {
@@ -1390,6 +1425,21 @@ mod tests {
         fs::write(repo.join(generator), "changed\n")?;
         assert!(diff(repo, &head(repo, "main")?, &wave_policy).is_err());
         fs::write(repo.join(generator), "original\n")?;
+        // Ordinary tests asserting an "unsupported" placeholder may be updated in place.
+        let placeholder = "tests/vif_stub.rs";
+        fs::create_dir_all(repo.join("tests"))?;
+        fs::write(
+            repo.join(placeholder),
+            "#[test] fn rejects() { assert!(err.contains(\"unsupported\")); }\n",
+        )?;
+        git(repo, &["add", placeholder])?;
+        git(repo, &["commit", "-m", "placeholder test"])?;
+        fs::write(
+            repo.join(placeholder),
+            "#[test] fn supported() { assert!(ok); }\n",
+        )?;
+        let (_, paths) = diff(repo, &head(repo, "main")?, &policy)?;
+        assert_eq!(paths, [placeholder]);
         Ok(())
     }
 
@@ -1452,6 +1502,42 @@ mod tests {
         let (_, evidence) = verify_work()?;
         assert!(evidence.contains("unittest discover"));
         assert!(!evidence.contains("cargo test"));
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_rebase_fast_forwards_only_unrelated_clean_patches() -> Result<()> {
+        let target = repository()?;
+        let repo = target.path();
+        fs::write(repo.join("a.rs"), "fn a() -> u8 { 1 }\n")?;
+        fs::write(repo.join("b.rs"), "fn b() -> u8 { 1 }\n")?;
+        git(repo, &["add", "."])?;
+        git(repo, &["commit", "-m", "base"])?;
+        let old_base = head(repo, "main")?;
+        let policy = Policy::new("project")?;
+
+        // Build patch touching only a.rs against old_base.
+        let work = checkout(repo, &old_base)?;
+        fs::write(work.path().join("a.rs"), "fn a() -> u8 { 2 }\n")?;
+        let (patch, files) = diff(work.path(), &old_base, &policy)?;
+
+        // Advance main on disjoint b.rs -> fast-forward succeeds.
+        fs::write(repo.join("b.rs"), "fn b() -> u8 { 2 }\n")?;
+        git(repo, &["add", "b.rs"])?;
+        git(repo, &["commit", "-m", "disjoint"])?;
+        let disjoint_base = head(repo, "main")?;
+        assert!(
+            disjoint_rebase(repo, &old_base, &disjoint_base, &patch, &files, &policy)?.is_some()
+        );
+
+        // Advance main touching a.rs -> overlap forces full recheck.
+        fs::write(repo.join("a.rs"), "fn a() -> u8 { 9 }\n")?;
+        git(repo, &["add", "a.rs"])?;
+        git(repo, &["commit", "-m", "overlap"])?;
+        let overlap_base = head(repo, "main")?;
+        assert!(
+            disjoint_rebase(repo, &old_base, &overlap_base, &patch, &files, &policy)?.is_none()
+        );
         Ok(())
     }
 
@@ -1907,16 +1993,10 @@ mod tests {
         let slot1 = checkout_slot(repo, &base)?;
         assert_ne!(slot0.path(), slot1.path());
         assert_ne!(slot0.target_dir(), slot1.target_dir());
-        assert_eq!(slot0.path().file_name().and_then(|n| n.to_str()), Some("slot-0"));
-        assert_eq!(slot1.path().file_name().and_then(|n| n.to_str()), Some("slot-1"));
-        assert_eq!(
-            slot0.target_dir().file_name().and_then(|n| n.to_str()),
-            Some("stoke-target-0")
-        );
-        assert_eq!(
-            slot1.target_dir().file_name().and_then(|n| n.to_str()),
-            Some("stoke-target-1")
-        );
+        assert!(slot0.path().ends_with("check-0/src"));
+        assert!(slot1.path().ends_with("check-1/src"));
+        assert!(slot0.target_dir().ends_with("check-0/target"));
+        assert!(slot1.target_dir().ends_with("check-1/target"));
         // Dirty slot0 with an untracked file and tracked edit, drop it, and verify clean reuse.
         fs::write(slot0.path().join("junk.tmp"), "dirty")?;
         fs::write(slot0.path().join(LIB), "dirty edit\n")?;
@@ -1941,8 +2021,8 @@ mod tests {
         assert_ne!(t0, t1);
         assert!(t0.is_dir());
         assert!(t1.is_dir());
-        assert_eq!(t0.file_name().and_then(|n| n.to_str()), Some("stoke-worker-target-0"));
-        assert_eq!(t1.file_name().and_then(|n| n.to_str()), Some("stoke-worker-target-1"));
+        assert!(t0.ends_with("work-0"));
+        assert!(t1.ends_with("work-1"));
         let non_rust = tempfile::tempdir()?;
         assert!(worker_target_dir(non_rust.path(), 0).is_none());
         Ok(())

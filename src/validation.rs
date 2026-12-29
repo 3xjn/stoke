@@ -1,5 +1,5 @@
-//! Kiln's PGO fixtures, measured against a trusted copy of the same branch.
-//! Both arguments are disposable checkouts. The caller runs crate tests first.
+//! Programs that Kiln's own tests write, run against the results that these tests expect.
+//! All checkouts are disposable. The caller runs crate tests first.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
@@ -11,9 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const GENERATOR: &str = "crates/kiln-luau/tests/pgo.rs";
-const FIXTURES: &str = "target/pgo-bench";
-
 pub(crate) fn run(command: &mut Command, cwd: &Path, timeout: Duration) -> Result<String> {
     let mut log = tempfile::tempfile()?;
     #[cfg(windows)]
@@ -21,6 +18,13 @@ pub(crate) fn run(command: &mut Command, cwd: &Path, timeout: Duration) -> Resul
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
+    // Only builds queue here.
+    let _slot = if command.get_program() == "cargo" {
+        command.env(crate::gate::HELD, "1");
+        Some(crate::gate::acquire(|_| {})?)
+    } else {
+        None
+    };
     let mut child = command
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -28,20 +32,13 @@ pub(crate) fn run(command: &mut Command, cwd: &Path, timeout: Duration) -> Resul
         .stderr(log.try_clone()?)
         .spawn()
         .with_context(|| format!("Cannot run {}", command.get_program().to_string_lossy()))?;
+    let _job = crate::gate::Job::new(&child);
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if start.elapsed() > timeout {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                let _ = Command::new("taskkill.exe")
-                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                    .creation_flags(0x08000000)
-                    .output();
-            }
             let _ = child.kill();
             let _ = child.wait();
             bail!("Kiln workload validation timed out");
@@ -71,89 +68,6 @@ impl std::fmt::Display for NoGain {
     }
 }
 impl std::error::Error for NoGain {}
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Check {
-    Differential,
-    Synthetic,
-    Game,
-}
-
-fn benchmark_report(data: &Value, check: Check) -> Result<String> {
-    ensure!(
-        data["comparisons"] == 2_161_080,
-        "Incomplete differential check"
-    );
-    let errors = data["errorsBefore"]
-        .as_u64()
-        .context("Missing reference result")?;
-    if check == Check::Differential {
-        return Ok(if errors == 0 {
-            "All 2,161,080 results matched the reference in both builds.".into()
-        } else {
-            format!("Reference mismatches fell from {errors} to 0 across 2,161,080 checks.")
-        });
-    }
-    ensure!(
-        errors == 0,
-        "Performance baseline disagrees with the reference"
-    );
-    let mut best = None;
-    let mut ratio = 1.0;
-    // Identical bytecode is never a gain. Lune encodes an empty table as {}.
-    let mut regression = None;
-    let mut details = Vec::new();
-    let rows = &data["measurements"];
-    ensure!(
-        rows.is_array() || rows.as_object().is_some_and(|o| o.is_empty()),
-        "Missing performance measurements"
-    );
-    for row in rows.as_array().into_iter().flatten() {
-        let name = row["name"].as_str().context("Missing workload name")?;
-        let time = row["ratio"].as_f64().context("Missing paired timing")?;
-        let wins = row["wins"].as_u64().context("Missing round count")?;
-        ensure!(time > 0. && wins <= 15, "Invalid measurements");
-        let consistent_loss = if check == Check::Game {
-            let losses = row["losses"].as_u64().context("Missing slowdown count")?;
-            ensure!(losses <= 15 - wins, "Invalid paired counts");
-            losses >= 13
-        } else {
-            false
-        };
-        if time >= 1.05 || consistent_loss {
-            regression = Some(format!(
-                "{name} took {:.1}% longer than the baseline.",
-                (time - 1.) * 100.
-            ));
-        }
-        details.push(format!(
-            "{name}: {:+.1}% time, {wins}/15 wins",
-            (time - 1.) * 100.
-        ));
-        if check == Check::Synthetic && wins >= 13 && time <= 0.95 && time < ratio {
-            ratio = time;
-            best = Some(format!(
-                "{name}: {:.1}% less time per tick ({wins}/15 rounds faster). All 2,161,080 checks matched.",
-                (1. - time) * 100.
-            ));
-        }
-    }
-    if let Some(reason) = regression {
-        return Err(NoGain(reason).into());
-    }
-    if check == Check::Game {
-        return Ok(format!("All 2,161,080 reference checks matched. {} changed synthetic workloads checked for regressions.", details.len()));
-    }
-    best.ok_or_else(|| {
-        NoGain(if details.is_empty() {
-            "The compiled code was identical on every measured workload. No speedup demonstrated."
-                .into()
-        } else {
-            format!("{LEGACY_NO_GAIN} {}", details.join("; "))
-        })
-        .into()
-    })
-}
 
 pub(crate) fn failed_benchmark(error: &str) -> Option<&str> {
     let (_, tail) = error.split_once("panicked at ")?;
@@ -271,13 +185,24 @@ fn generate(dir: &Path, stem: &str) -> Result<()> {
     Ok(())
 }
 
-// The workload supplies deterministic inputs and expected outputs. Only
-// Stoke decides how to time the two builds and which changes qualify.
-fn supplemental(a: &Path, b: &Path, stem: &str, measure: bool) -> Result<Option<Value>> {
-    check_oracle(a, b, stem)?;
-    let result = replay(a, b, stem, if measure { "performance" } else { "check" })?;
+/// Runs the programs that the workload tests of `dir` wrote. Their results must be the expected ones.
+pub(crate) fn check_workloads(dir: &Path) -> Result<usize> {
+    let mut count = 0;
+    for entry in fs::read_dir(dir.join("crates/kiln-luau/tests"))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if crate::git::is_generator(&format!("crates/kiln-luau/tests/{name}")) {
+            check_workload(dir, name.trim_end_matches(".rs"))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn check_workload(dir: &Path, stem: &str) -> Result<()> {
+    check_oracle(dir, dir, stem)?;
+    let result = replay(dir, dir, stem, "check")?;
     ensure!(result["checked"] == 256, "Incomplete {stem} validation");
-    Ok(result.get("sample").cloned())
+    Ok(())
 }
 
 fn check_oracle(a: &Path, b: &Path, stem: &str) -> Result<()> {
@@ -318,7 +243,7 @@ pub(crate) fn check_added_benchmarks(dir: &Path, paths: &[String]) -> Result<()>
     for path in paths.iter().filter(|p| crate::git::is_generator(p)) {
         let stem = Path::new(path).file_stem().unwrap().to_str().unwrap();
         generate(dir, stem)?;
-        supplemental(dir, dir, stem, false)?;
+        check_workload(dir, stem)?;
     }
     Ok(())
 }
@@ -544,114 +469,6 @@ pub(crate) fn check_benchmark_repair(base: &Path, candidate: &Path, path: &str) 
     ))
 }
 
-fn extra_samples(base: &Path, candidate: &Path) -> Result<Vec<Value>> {
-    let tests = "crates/kiln-luau/tests";
-    let mut samples = Vec::new();
-    for entry in fs::read_dir(base.join(tests))? {
-        let path = format!("{tests}/{}", entry?.file_name().to_string_lossy());
-        if !crate::git::is_generator(&path) {
-            continue;
-        }
-        ensure!(
-            fs::read(base.join(&path))? == fs::read(candidate.join(&path))?,
-            "Changed benchmark: {path}"
-        );
-        let stem = Path::new(&path).file_stem().unwrap().to_str().unwrap();
-        generate(base, stem)?;
-        generate(candidate, stem)?;
-        if let Some(row) = supplemental(base, candidate, stem, true)? {
-            samples.push(row);
-        }
-    }
-    Ok(samples)
-}
-
-pub fn compare(base: &Path, candidate: &Path, check: Check) -> Result<String> {
-    let measure = check != Check::Differential;
-    ensure!(
-        base.canonicalize()? != candidate.canonicalize()?,
-        "Independent checkouts required"
-    );
-    ensure!(
-        fs::read(base.join(GENERATOR))? == fs::read(candidate.join(GENERATOR))?,
-        "The candidate changed the benchmark generator"
-    );
-    for dir in [base, candidate] {
-        let output = run(
-            Command::new("cargo")
-                .args([
-                    "test",
-                    "--locked",
-                    "--quiet",
-                    "-p",
-                    "kiln-luau",
-                    "--test",
-                    "pgo",
-                    "pgo_bench_inputs",
-                    "--",
-                    "--ignored",
-                    "--exact",
-                ])
-                .env("CARGO_TARGET_DIR", dir.canonicalize()?.join("target")),
-            dir,
-            Duration::from_secs(600),
-        )?;
-        ensure!(
-            output.contains("1 passed;"),
-            "Kiln did not generate benchmark inputs"
-        );
-    }
-    let a = base.join(FIXTURES);
-    let b = candidate.join(FIXTURES);
-    ensure!(
-        fs::read(a.join("manifest.json"))? == fs::read(b.join("manifest.json"))?,
-        "Workload manifests differ"
-    );
-    for task in [
-        "monomorphic-entities",
-        "bimorphic-entities",
-        "untyped-dispatch",
-    ] {
-        for kind in ["ir", "profile"] {
-            let file = format!("{task}-{kind}.json");
-            ensure!(
-                fs::read(a.join(&file))? == fs::read(b.join(&file))?,
-                "Input mismatch: {file}"
-            );
-        }
-    }
-    let temp = tempfile::tempdir()?;
-    fs::write(
-        temp.path().join("compare.luau"),
-        include_bytes!("../validation/kiln.luau"),
-    )?;
-    let output = run(
-        Command::new("lune")
-            .args(["run", "compare.luau"])
-            .arg(std::path::absolute(a)?)
-            .arg(std::path::absolute(b)?)
-            .arg(if measure {
-                "performance"
-            } else {
-                "differential"
-            }),
-        temp.path(),
-        Duration::from_secs(120),
-    )?;
-    let mut data: Value =
-        serde_json::from_str(output.trim()).context("Invalid workload results")?;
-    if measure {
-        let rows = &mut data["measurements"];
-        if rows.as_object().is_some_and(|o| o.is_empty()) {
-            *rows = Value::Array(Vec::new());
-        }
-        rows.as_array_mut()
-            .context("Missing timing results")?
-            .extend(extra_samples(base, candidate)?);
-    }
-    benchmark_report(&data, check)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,50 +583,35 @@ mod tests {
     }
 
     #[test]
-    fn no_gain_is_distinct_from_incomplete_or_failed_verification() {
-        let mut data = json!({"comparisons":2161080,"errorsBefore":0,"measurements":{}});
-        assert!(benchmark_report(&data, Check::Synthetic).unwrap_err().is::<NoGain>());
-        data["measurements"] = json!([{"name":"extra","ratio":1.07,"wins":0}]);
-        assert!(benchmark_report(&data, Check::Synthetic).unwrap_err().is::<NoGain>());
-        data["measurements"] = Value::Null;
-        assert!(!benchmark_report(&data, Check::Synthetic).unwrap_err().is::<NoGain>());
-        data["errorsBefore"] = 1.into();
-        data["measurements"] = json!([]);
-        assert!(!benchmark_report(&data, Check::Synthetic).unwrap_err().is::<NoGain>());
-    }
-
-    #[test]
-    fn new_workload_uses_a_separate_oracle_and_paired_timing() -> Result<()> {
+    fn workloads_must_give_their_expected_results() -> Result<()> {
         if Command::new("lune").arg("--version").output().is_err() {
             return Ok(());
         }
-        let a = tempfile::tempdir()?;
-        let b = tempfile::tempdir()?;
-        let stem = "stoke_bench_grid";
-        for (root, expr) in [(a.path(), "i * 2"), (b.path(), "i + i")] {
-            let dir = root.join("target/stoke-bench");
-            fs::create_dir_all(&dir)?;
+        let repo = tempfile::tempdir()?;
+        let tests = repo.path().join("crates/kiln-luau/tests");
+        let out = repo.path().join("target/stoke-bench");
+        fs::create_dir_all(&tests)?;
+        fs::create_dir_all(&out)?;
+        fs::write(tests.join("pgo.rs"), "")?;
+        assert_eq!(check_workloads(repo.path())?, 0);
+        fs::write(tests.join("stoke_bench_grid.rs"), "")?;
+        assert!(check_workloads(repo.path()).is_err(), "nothing written");
+        fs::write(
+            out.join("stoke_bench_grid.json"),
+            serde_json::to_vec(&(1..=256).map(|i| i * 2).collect::<Vec<_>>())?,
+        )?;
+        let tick = |expr: &str| {
             fs::write(
-                dir.join(format!("{stem}.json")),
-                serde_json::to_vec(&(1..=256).map(|i| i * 2).collect::<Vec<_>>())?,
-            )?;
-            fs::write(
-                dir.join(format!("{stem}.luau")),
+                out.join("stoke_bench_grid.luau"),
                 format!(
                     "--!optimize 2\nreturn function() return {{tick=function(i) return {expr} end}} end"
                 ),
-            )?;
-        }
-        assert!(supplemental(a.path(), a.path(), stem, false)?.is_none());
-        let sample = supplemental(a.path(), b.path(), stem, true)?.unwrap();
-        assert_eq!(sample["name"], stem);
-        assert!(sample["wins"].as_u64().unwrap() + sample["losses"].as_u64().unwrap() <= 15);
-        assert!(sample["ratio"].as_f64().unwrap() > 0.);
-        fs::write(
-            b.path().join(format!("target/stoke-bench/{stem}.luau")),
-            "--!optimize 2\nreturn function() return {tick=function(i) return i end} end",
-        )?;
-        assert!(supplemental(a.path(), b.path(), stem, true).is_err());
+            )
+        };
+        tick("i + i")?;
+        assert_eq!(check_workloads(repo.path())?, 1);
+        tick("if i == 200 then 1 else i + i")?;
+        assert!(check_workloads(repo.path()).is_err(), "wrong result");
         Ok(())
     }
 
@@ -849,44 +651,6 @@ mod tests {
         assert_eq!(check()?["function"], "escape_probe");
         write(b.path(), "if i == 17 then 5 else i", probe)?;
         assert_eq!(check()?["mismatch"], 17);
-        Ok(())
-    }
-
-    #[test]
-    fn game_checks_allow_neutral_synthetics_and_block_repeatable_losses() {
-        let mut data = json!({"comparisons":2161080,"errorsBefore":0,"measurements":[]});
-        assert!(benchmark_report(&data, Check::Game).is_ok());
-        data["measurements"] = json!([{"name":"A","ratio":1.001,"wins":2,"losses":13}]);
-        assert!(benchmark_report(&data, Check::Game).unwrap_err().is::<NoGain>());
-        data["measurements"][0]["losses"] = 10.into();
-        assert!(benchmark_report(&data, Check::Game).is_ok());
-        data["errorsBefore"] = 1.into();
-        assert!(benchmark_report(&data, Check::Game).is_err());
-    }
-
-    #[test]
-    fn timing_gate_requires_consistent_gains_without_regressions() {
-        let mut data = json!({"comparisons":2161080,"errorsBefore":0,"measurements":[]});
-        assert!(benchmark_report(&data, Check::Synthetic).is_err());
-        data["measurements"] = json!([{"name":"A","ratio":0.93,"wins":12}]);
-        assert!(benchmark_report(&data, Check::Synthetic).is_err());
-        data["measurements"][0]["wins"] = 13.into();
-        assert!(benchmark_report(&data, Check::Synthetic).unwrap().contains("7.0%"));
-        data["measurements"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"name":"B","ratio":1.06,"wins":1}));
-        assert!(benchmark_report(&data, Check::Synthetic).is_err());
-    }
-
-    #[test]
-    #[ignore = "requires STOKE_BASE and STOKE_CANDIDATE pointing to disposable copies of the same Kiln commit, plus Cargo and Lune"]
-    fn identical_builds_match_but_do_not_qualify_for_a_speedup() -> Result<()> {
-        let a = std::env::var("STOKE_BASE")?;
-        let b = std::env::var("STOKE_CANDIDATE")?;
-        println!("{}", compare(Path::new(&a), Path::new(&b), Check::Differential)?);
-        let err = compare(Path::new(&a), Path::new(&b), Check::Synthetic).unwrap_err();
-        ensure!(err.is::<NoGain>(), "{err}");
         Ok(())
     }
 }

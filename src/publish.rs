@@ -21,6 +21,16 @@ pub struct Approval {
     game_gate: Option<PathBuf>,
 }
 
+impl Approval {
+    pub fn rebase(&mut self, base: String, tree: String) {
+        self.base = base;
+        self.tree = tree;
+    }
+    pub fn has_pull(&self) -> bool {
+        self.pull.is_some()
+    }
+}
+
 pub fn approve(c: &Config, i: &mut Item, tree: String) {
     if i.publish_to.is_none()
         || i.publish_to != c.auto_pr
@@ -59,7 +69,7 @@ pub fn pending(c: &Config, i: &Item) -> bool {
         && i.scope_verified()
         && i.publication
             .as_ref()
-            .is_some_and(|a| a.pull.is_some() && a.attempts < 3)
+            .is_some_and(|a| a.pull.is_some() && a.base == i.base && a.attempts < 3)
 }
 
 pub fn settling(c: &Config, i: &Item) -> bool {
@@ -70,13 +80,28 @@ pub fn settling(c: &Config, i: &Item) -> bool {
 // local until the first PR settles and the dispatcher refreshes the base.
 pub fn next<'a>(c: &Config, db: &'a Db, now: DateTime<Utc>) -> Option<&'a Item> {
     let polling = db.items.iter().any(|i| pending(c, i));
-    db.items.iter().find(|i| {
-        due(c, i, now)
-            && crate::wave::eligible(db,i)
-            && (!polling || pending(c, i))
-            && db.active_for(i.id()).is_none()
-            && board::waiting_for(db, i).is_empty()
-    })
+    db.items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| {
+            due(c, i, now)
+                && (crate::health::allows(db, i) || pending(c, i))
+                && crate::wave::eligible(db, i)
+                && (!polling || pending(c, i))
+                && db.active_for(i.id()).is_none()
+                && board::waiting_for(db, i).is_empty()
+        })
+        .min_by_key(|(idx, i)| {
+            let urgent = i.order["priority"] == true || crate::probe::is_probe_card(i);
+            let is_scan = i.id().starts_with("scan-");
+            (
+                u8::from(!pending(c, i)),
+                u8::from(!urgent),
+                u8::from(is_scan),
+                *idx,
+            )
+        })
+        .map(|(_, i)| i)
 }
 
 pub fn busy(c: &Config, i: &Item) -> bool {
@@ -580,8 +605,10 @@ mod tests {
             auto_pr: Some("example/demo".into()),
             auto_merge: false,
             game_benchmark: None,
+            local_probe: None,
             helium_execution: false,
             gemini_discovery: false,
+            discovery: true,
             t3_bridge: PathBuf::new(),
             env: Default::default(),
             path_prepend: vec![],
@@ -670,6 +697,34 @@ mod tests {
         assert!(link("example/demo", "main", &pr, Some("other")).is_err());
         assert!(link("example/fork", "main", &pr, None).is_err());
         assert!(link("example/demo", "stable", &pr, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_pull_base_never_deadlocks_sibling_publish() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = fixture(tmp.path())?;
+        c.auto_merge = true;
+        let mut stale = Item::new("stale", "stale", "ev".into());
+        stale.stage = Stage::Ready;
+        stale.base = "new_base".into();
+        stale.publish_to = c.auto_pr.clone();
+        stale.reviewed_scope = stale.scope_key();
+        approve(&c, &mut stale, "tree1".into());
+        let p = stale.publication.as_mut().unwrap();
+        p.base = "old_base".into();
+        p.pull = Some(Pull { number: 1, head: "abc".into() });
+        assert!(!pending(&c, &stale));
+        assert!(!due(&c, &stale, Utc::now()));
+
+        let mut good = Item::new("good", "good", "ev".into());
+        good.stage = Stage::Ready;
+        good.base = "new_base".into();
+        good.publish_to = c.auto_pr.clone();
+        good.reviewed_scope = good.scope_key();
+        approve(&c, &mut good, "tree2".into());
+        let db = Db { items: vec![stale, good], ..Default::default() };
+        assert_eq!(next(&c, &db, Utc::now()).map(Item::id), Some("good"));
         Ok(())
     }
 
@@ -767,6 +822,43 @@ mod tests {
             fs::read_to_string(repo.join("a.rs"))?,
             "private work in progress"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn next_prioritizes_probe_and_priority_ready_cards_before_scans() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = fixture(tmp.path())?;
+        c.auto_pr = Some("org/demo".into());
+        let now = Utc::now();
+        let make_ready = |id: &str| {
+            let mut i = Item::new(id, id, String::new());
+            i.stage = Stage::Ready;
+            i.base = "base1".into();
+            i.focus = "project".into();
+            i.publish_to = c.auto_pr.clone();
+            i.reviewed_scope = i.scope_key();
+            i.publication = Some(Approval {
+                patch: digest(&i.patch),
+                base: "base1".into(),
+                tree: "tree1".into(),
+                attempts: 0,
+                retry_at: now - chrono::Duration::seconds(1),
+                pull: None,
+                initial_wait: false,
+                game_gate: None,
+            });
+            i
+        };
+        let scan = make_ready("scan-1");
+        let report = make_ready("report-1");
+        let mut probe = make_ready("probe-1");
+        probe.order["localProbe"] = true.into();
+        let mut db = Db::default();
+        db.items = vec![scan, report, probe];
+        assert_eq!(next(&c, &db, now).map(Item::id), Some("probe-1"));
+        db.items.remove(2);
+        assert_eq!(next(&c, &db, now).map(Item::id), Some("report-1"));
         Ok(())
     }
 }

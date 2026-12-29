@@ -12,9 +12,9 @@ Open Inbox and expand a project to edit its goal. Describe what matters to users
 
 Each registered checkout needs its own configuration, state directory, branch, port and matching T3 feed. Run `stoke --config PATH serve` for a separate worker. The login launcher uses the default configuration. `available` lists supported work types for that checkout. If omitted, generic project checks are used. Stoke saves the goal and pause state in the project's `work.json` under its state directory. This does not enable unrelated T3 projects. The three optional policies below require Kiln's workspace layout.
 
-- **Performance** compares the current commit and the proposed patch on three 500-entity, 120-tick workloads in ordinary, profile-guided and release variants. Without a game driver, a changed workload must use at least 5% less median time per tick and win at least 13 of 15 paired rounds. Any measured slowdown of 5% or more blocks approval. Identical bytecode cannot qualify.
+- **Performance** compares the current commit and the proposed patch in a real game, see below. It needs `game_benchmark`. Lune is never used to judge speed, because it is another runtime than Roblox.
 - **Differential testing** asks the worker to compare optimized and unoptimized behavior. The added integration test must fail at runtime on the original branch and pass with the patch.
-- Both modes check results against an independent Luau reference over 2,161,080 comparisons per build, run locked tests for kiln-ir, kiln-opt and kiln-luau, and repeat verification on Apply. These checks cover the selected workloads, not every possible program.
+- Both modes run locked tests for kiln-ir, kiln-opt and kiln-luau, compare the results of every workload with independently derived ones, and repeat verification on Apply. These checks cover the selected workloads, not every possible program.
 - **Validation bugs** require a regression test in kiln-ir.
 
 ## Optional game replay
@@ -23,7 +23,7 @@ Set `game_benchmark` on a project to the absolute path of a trusted local Python
 
 - `profile BASE` returns a nonempty `hot` array of records with `function`, positive `calls` and numeric `percent`. Discovery requires each new performance proposal to cite a measured function in its evidence. Profile data goes to the agents, so include only information suitable for them to see.
 - `compare BASE CANDIDATE` builds both compilers from the supplied directories, including staged changes. Use identical game inputs, seed and route. Check gameplay state on every tick. Exclude instrumentation and warmup from timings and alternate build order. Return `name`, `ticks` per replay and exactly 15 `rounds` of positive elapsed times in `[before, after]` order. Return `{"identical":true}` for identical game output.
-- With a game driver, synthetic workloads guard correctness and regressions. They cannot qualify a patch alone. Either the replay or one preselected operation exercised by that replay must have lower median paired time and win at least 13 of 15 rounds. No minimum percentage applies. A slowdown in 13 rounds or a median slowdown of at least 5% blocks either route. Ties count as neither wins nor losses.
+- Either the replay or one preselected operation exercised by that replay must have lower median paired time and win at least 13 of 15 rounds. No minimum percentage applies. A slowdown in 13 rounds or a median slowdown of at least 5% blocks either route. Ties count as neither wins nor losses.
 - For an operation-only claim, supply an additional `operation` object with its `name`, positive matched `calls` per run, and 15 timing `rounds` in the same format. Preselect the target from baseline measurements before testing gains. Time it separately so instrumentation cannot affect game timing. Missing or invalid measurements prevent approval. A simulation result alone cannot establish a frame rate improvement.
 
 ## T3 threads
@@ -42,7 +42,7 @@ Apply requires a fresh click. Stoke checks the snapshot again and retests both t
 
 ## Behavior and limits
 
-- For the optional Kiln profile, use one configuration per checkout. Only new or modified Rust source and test files in the selected packages are eligible. The benchmark generator is protected. Manifest changes, deletion and unrelated edits are rejected. Work starts from committed code on the configured branch. Uncommitted edits are excluded from the proposed commit.
+- For the optional Kiln profile, use one configuration per checkout. Only new or modified Rust source and test files in the selected packages are eligible. Existing workloads are protected. Manifest changes, deletion and unrelated edits are rejected. Work starts from committed code on the configured branch. Uncommitted edits are excluded from the proposed commit.
 - The investigator searches independently of the execution queue. Gemini (gemini-helium-high) looks for work in an isolated clone, with Claude Sonnet 5.5 fallback on failure. Sonnet also classifies reports, investigates and repairs. Stoke makes no automatic Codex calls. The daemon tests an exported patch on a clean clone with the task-specific checks above. Claude Opus 5.5 (claude-opus-5-5) independently reviews the patch and must approve its exact digest. No-finding reports have no Apply action. Background calls consume the signed-in accounts' usage. Keep secrets out of issue reports.
 - An initial failure permits two repair attempts. A specific review rejection or a diagnosed runtime regression can trigger one further repair. An incomplete verdict requires fresh verification and independent review. Each branch change invalidates open approvals. Apply repeats tests and checks touched paths before a fast-forward commit. Restarting invalidates approvals and never replays an interrupted Apply click.
 - The Kiln profile has stricter package and benchmark requirements than generic projects. No cloud scheduler or T3 scheduled task is required.
@@ -57,7 +57,7 @@ Create a separate feature card for a new workload. Use a new Rust integration te
 - The `.luau` file starts with `--!optimize 2` on its own line and returns a factory as in the PGO generator. Its module exposes a deterministic numeric `tick(i)`.
 - The `.json` file contains an independently computed array of 256 finite numeric results for inputs 1 through 256.
 
-Stoke checks every output before accepting the benchmark. Subsequent performance trials regenerate the workload on both branches, require identical expected outputs, and time changed bytecode with the same paired rounds and thresholds as the built-in workloads. A performance patch cannot add or rewrite a benchmark.
+Stoke checks every output before accepting the benchmark, and again for every later compiler change. A performance patch cannot add or rewrite a benchmark.
 
 A completed trial without a qualifying gain goes to Done as **No speedup**. The reports remain accessible. A broken test, inconsistent oracle, missing measurement data or failed build is a verification error and never qualifies as a negative timing result.
 

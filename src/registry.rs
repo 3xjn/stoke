@@ -17,6 +17,8 @@ pub struct Hub {
     gemini: bool,
     projects: Vec<Config>,
     port: u16,
+    /// In bytes, for the builds of all projects together.
+    pub cache_limit: u64,
 }
 
 fn bind(port: u16) -> Result<Server> {
@@ -52,6 +54,7 @@ impl Hub {
             port,
             bridge: PathBuf::from(raw["t3_bridge"].as_str().unwrap_or_default()),
             gemini: raw["gemini_discovery"].as_bool().unwrap_or(false),
+            cache_limit: raw["cache_gb"].as_u64().unwrap_or(60) * 1_000_000_000,
         })
     }
     pub fn drain(&self) -> PathBuf {
@@ -60,7 +63,7 @@ impl Hub {
             |c| c.state.join("drain"),
         )
     }
-    fn all(&self) -> impl Iterator<Item = &Config> {
+    pub fn all(&self) -> impl Iterator<Item = &Config> {
         self.primary.iter().chain(&self.projects)
     }
     pub fn select(&self, project: Option<&str>) -> Result<&Config> {
@@ -147,8 +150,10 @@ impl Hub {
             auto_pr: None,
             auto_merge: false,
             game_benchmark: None,
+            local_probe: None,
             helium_execution: false,
             gemini_discovery: self.gemini,
+            discovery: true,
             t3_bridge: self.bridge.clone(),
             env: Default::default(),
             path_prepend: vec![],
@@ -206,10 +211,13 @@ impl Hub {
         }
     }
     pub fn serve(&mut self) -> Result<()> {
+        cache::use_tmp()?;
         let server = bind(self.port)?;
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
         ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
+        let (limit, signal) = (self.cache_limit, stop.clone());
+        std::thread::spawn(move || cache::run(limit, &|| !signal.load(Ordering::Acquire)));
         let drain = self.drain();
         if self.primary.is_none() && drain.try_exists()? {
             fs::remove_file(&drain)?;

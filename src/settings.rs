@@ -159,7 +159,7 @@ impl Policy {
                 "Find a concrete, reproducible defect or measurable improvement in the project, guided by its goal. Respect its documented conventions and existing test suite."
             }
             "performance" => {
-                "Speed up generated Luau on the existing monomorphic-entities, bimorphic-entities or untyped-dispatch workloads, or eligible existing crates/kiln-luau/tests/stoke_bench_*.rs workloads. Examine the generator in crates/kiln-luau/tests/pgo.rs, docs/pgo.md, optimizer and Luau emitter. Identify a specific repeated cost and a measurable opportunity. Focus on actual runtime, not compilation time or validation. Do not change benchmark inputs, timings, harnesses or existing expectations. No special casing fixtures. Keep all observable behavior unchanged."
+                "Speed up generated Luau in Roblox. Examine docs/pgo.md, the optimizer and the Luau emitter. Identify a specific repeated cost and a measurable opportunity. Focus on actual runtime, not compilation time or validation. Do not change benchmark inputs, timings, harnesses or existing expectations. No special casing fixtures. Keep all observable behavior unchanged."
             }
             "differential" => {
                 "Find a concrete program where optimized and unoptimized Luau disagree. Examine crates/kiln-luau/tests/optimization.rs and kiln-opt passes. Compare return values, signed zero, side effects, errors or evaluation order. Require a reproducible discrepancy with identical input in Lune. Exclude validation, diagnostic wording and style."
@@ -181,10 +181,10 @@ impl Policy {
                 "Add a new test file with meaningful assertions about the behavior delivered. For Rust add a package tests/<name>.rs integration test with #[test] and assert!, assert_eq! or assert_ne!. For new scripts/<name>.py add scripts/test_<name>.py with unittest.TestCase, def test_... and self.assert... . Existing scripts and test files are read-only. Run the relevant checks and report measured evidence. Leave no edits if you cannot verify the result."
             }
             "performance" if self.game_benchmark.is_some() => {
-                "Cite a measured game hotspot and identify the part of its cost the compiler can affect. Add focused semantic coverage. Stoke runs the existing benchmarks, then independently recompiles the real game with both compilers. Require matching replay state and lower median time with 13/15 wins on either the game or an operation independently measured during gameplay. No fixed minimum gain. Reject regressions and distinguish operation-only wins. Do not claim FPS gains. If no safe improvement exists leave no edits and return clear."
+                "Cite a measured game hotspot and identify the part of its cost the compiler can affect. Add focused semantic coverage. Stoke runs the tests, then independently recompiles the real game with both compilers. Require matching replay state and lower median time with 13/15 wins on either the game or an operation independently measured during gameplay. No fixed minimum gain. Reject regressions and distinguish operation-only wins. Do not claim FPS gains. If no safe improvement exists leave no edits and return clear."
             }
             "performance" => {
-                "Demonstrate a specific missed optimization and add focused semantic coverage. Measure the relevant workload before and after when possible. Stoke independently benchmarks the candidate against its parent and rejects noise and regressions. Do not invent gains. If no safe improvement exists leave no edits and return clear."
+                "Demonstrate a specific missed optimization and add focused semantic coverage. Speed is only measured in a configured game, so state that no game is configured. Do not invent gains. If no safe improvement exists leave no edits and return clear."
             }
             "differential" => {
                 "First add a failing differential regression test comparing compile_unoptimized and compile on identical input under Lune, then fix it and rerun. Preserve the test and cite the exact differing behavior before and after."
@@ -215,8 +215,10 @@ mod tests {
             auto_pr: None,
             auto_merge: false,
             game_benchmark: None,
+            local_probe: None,
             helium_execution: false,
             gemini_discovery: false,
+            discovery: true,
             t3_bridge: PathBuf::new(),
             env: Default::default(),
             path_prepend: vec![],

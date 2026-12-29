@@ -1,160 +1,219 @@
+//! Deletes what the runs of a project leave behind. Open cards say what is still needed.
 use super::*;
-use std::time::Instant;
+use cache::{DAY, idle, remove};
 
-const IDLE: Duration = Duration::from_secs(10 * 60);
-const INTERVAL: Duration = Duration::from_secs(5 * 60);
-const CACHE: [&str; 4] = ["incremental", "deps", "build", ".fingerprint"];
+const INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How long the unsaved files of a deleted checkout can still be brought back.
+const KEEP: chrono::Duration = chrono::Duration::days(30);
+
+struct Garbage {
+    what: &'static str,
+    path: PathBuf,
+    /// For a checkout, which is saved first and goes together with its branch.
+    branch: Option<String>,
+}
+
+fn worktrees() -> PathBuf {
+    gate::home().join(".t3/worktrees")
+}
 
 pub fn run(repo: &Path, db: &Shared, running: &dyn Fn() -> bool) {
-    let Some(home) = std::env::home_dir() else {
-        return;
-    };
-    let root = home.join(".t3/worktrees");
     while running() {
-        let pending = |branch: &str| {
-            db.lock()
-                .unwrap()
-                .items
-                .iter()
-                .any(|i| i.pending.as_ref().is_some_and(|t| t.branch == branch))
+        let mut count = 0;
+        let mut act = |g: Garbage| {
+            let deleted = match &g.branch {
+                Some(branch) => retire(repo, &g.path, branch),
+                None => remove(&g.path).map_err(Into::into),
+            };
+            match deleted {
+                Ok(()) => count += 1,
+                Err(e) => eprintln!("{} cleanup {}: {e:#}", Utc::now(), g.path.display()),
+            }
         };
-        match sweep(repo, &root, &pending, running, IDLE) {
-            Ok(0) => (),
-            Ok(n) => eprintln!(
-                "{} {} cleaned {n} idle Cargo profiles",
-                Utc::now(),
-                repo.display()
-            ),
-            Err(e) => eprintln!("{} build cleanup: {e:#}", Utc::now()),
+        let needs = |branch: &str| db.lock().unwrap().needs(branch);
+        if let Err(e) = sweep(repo, &worktrees(), &needs, running, DAY, &mut act)
+            .and_then(|()| expire(repo, KEEP))
+        {
+            eprintln!("{} cleanup: {e:#}", Utc::now());
         }
-        let start = Instant::now();
-        while running() && start.elapsed() < INTERVAL {
-            std::thread::sleep(Duration::from_secs(2));
+        if count > 0 {
+            eprintln!("{} {} cleaned {count} leftovers", Utc::now(), repo.display());
+        }
+        cache::wait(INTERVAL, running);
+    }
+}
+
+/// Prints what the service would delete now.
+pub fn list<'a>(projects: impl Iterator<Item = &'a Config>, limit: u64) -> Result<()> {
+    for c in projects {
+        let db = c.read()?;
+        let mut found = std::collections::BTreeMap::<_, (usize, u64)>::new();
+        let mut act = |g: Garbage| {
+            let sum = found.entry(g.what).or_default();
+            sum.0 += 1;
+            sum.1 += cache::size(&g.path);
+        };
+        sweep(&c.repo, &worktrees(), &|b| db.needs(b), &|| true, DAY, &mut act)?;
+        println!("{}", c.name);
+        for (what, (count, size)) in found {
+            println!("  {}: {count} {what}", cache::gb(size));
         }
     }
+    let (total, surplus) = cache::surplus(&cache::root(), limit, &mut Default::default())?;
+    println!("Shared cache, {} of {}", cache::gb(total), cache::gb(limit));
+    for (dir, size) in surplus {
+        println!("  {}: {}", cache::gb(size), dir.display());
+    }
+    println!("Nothing was deleted. The service does that while it runs.");
+    Ok(())
 }
 
 fn sweep(
     repo: &Path,
     root: &Path,
-    pending: &dyn Fn(&str) -> bool,
+    needs: &dyn Fn(&str) -> bool,
     running: &dyn Fn() -> bool,
     age: Duration,
-) -> Result<usize> {
-    if !root.is_dir() {
-        return Ok(0);
+    act: &mut dyn FnMut(Garbage),
+) -> Result<()> {
+    let common = git::git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    // Builds were in here before all projects shared one cache.
+    for path in cache::children(Path::new(common.trim())) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if ["stoke-target-", "stoke-worker-target-", "stoke-work"]
+            .iter()
+            .any(|old| name.starts_with(old))
+            && running()
+        {
+            act(Garbage {
+                what: "old build folders",
+                path,
+                branch: None,
+            });
+        }
     }
-    let root = root.canonicalize()?;
+    let Ok(root) = root.canonicalize() else {
+        return Ok(());
+    };
     let list = git::git(repo, &["worktree", "list", "--porcelain", "-z"])?;
-    let mut count = 0;
     // Git lists the primary checkout first. Only linked T3 Stoke branches qualify.
     for record in list.split("\0\0").skip(1) {
         if !running() {
             break;
         }
-        let Some(path) = record
-            .split('\0')
-            .next()
-            .and_then(|s| s.strip_prefix("worktree "))
+        let field = |name| record.split('\0').find_map(|s| s.strip_prefix(name));
+        let (Some(path), Some(id)) = (field("worktree "), field("branch refs/heads/stoke/run-"))
         else {
             continue;
         };
-        let Some(id) = record
-            .split('\0')
-            .find_map(|s| s.strip_prefix("branch refs/heads/stoke/run-"))
-        else {
-            continue;
-        };
+        let path = Path::new(path);
+        let parent = path.parent().and_then(|p| p.canonicalize().ok());
         if id.len() != 32
             || !id.bytes().all(|b| b.is_ascii_hexdigit())
-            || record
-                .split('\0')
-                .any(|s| s.starts_with("locked") || s.starts_with("prunable"))
+            || field("locked").is_some()
+            || parent.as_deref().and_then(Path::parent) != Some(&root)
+            || !path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&format!("stoke-run-{}-", &id[..13])))
         {
             continue;
+        }
+        // Without its folder, it was being deleted when Stoke ended.
+        if let Ok(meta) = path.symlink_metadata() {
+            let link = fs::read_to_string(path.join(".git")).unwrap_or_default();
+            let Some(dir) = link.trim().strip_prefix("gitdir: ") else {
+                continue;
+            };
+            let index = path.join(dir).join("index");
+            if !meta.is_dir() || !idle(path, age) || (index.exists() && !idle(&index, age)) {
+                continue;
+            }
         }
         let branch = format!("stoke/run-{id}");
-        let path = Path::new(path);
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.starts_with(&format!("stoke-run-{}-", &id[..13])) || pending(&branch) {
-            continue;
-        }
-        let Ok(dir) = path.canonicalize() else {
-            continue;
-        };
-        if dir.parent().and_then(Path::parent) != Some(&root)
-            || dir.file_name() != path.file_name()
-            || !dir.join(".git").is_file()
-        {
-            continue;
-        }
-        for profile in ["debug", "release"] {
-            if !running() {
-                break;
-            }
-            match clean(&dir, profile, &branch, age) {
-                Ok(true) => count += 1,
-                Ok(false) => (),
-                Err(e) => eprintln!("{} cleanup {}: {e:#}", Utc::now(), dir.display()),
+        if !needs(&branch) {
+            act(Garbage {
+                what: "checkouts that no open card needs",
+                path: path.into(),
+                branch: Some(branch),
+            });
+        } else if path.exists() {
+            let ignored = git::git(
+                path,
+                &[
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "--directory",
+                    "-z",
+                ],
+            )?;
+            for file in ignored.split_terminator('\0') {
+                act(Garbage {
+                    what: "ignored files in checkouts of open cards",
+                    path: path.join(file.trim_end_matches('/')),
+                    branch: None,
+                });
             }
         }
     }
-    Ok(count)
+    Ok(())
 }
 
-fn idle(path: &Path, age: Duration) -> bool {
-    path.metadata()
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|d| d >= age)
+/// Deletes a checkout and its branch. What was in it stays as a hidden commit for a while.
+fn retire(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    save(repo, path, branch)?;
+    remove(path).context("still in use")?;
+    let path = path.to_str().context("worktree path")?;
+    git::git(repo, &["worktree", "remove", "--force", path])?;
+    git::git(repo, &["branch", "-D", branch])?;
+    Ok(())
 }
 
-fn clean(dir: &Path, profile: &str, branch: &str, age: Duration) -> Result<bool> {
-    let target = dir.join("target");
-    let base = target.join(profile);
-    if !base.join("deps").is_dir()
-        || !idle(&base, age)
-        || base.canonicalize()? != base
-        || !fs::read_to_string(target.join("CACHEDIR.TAG"))
-            .unwrap_or_default()
-            .starts_with("Signature: 8a477f597d28d172789f06886806bc55")
-    {
-        return Ok(false);
+fn save(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    let saved = branch.replace("stoke/run-", "refs/stoke/saved/");
+    if !path.exists() {
+        // Saved before the folder was deleted. The empty old value never overwrites that.
+        let _ = git::git(repo, &["update-ref", &saved, branch, ""]);
+        return Ok(());
     }
-    // Keep Cargo's lock file in place, including during removal.
-    let lock = base.join(".cargo-lock");
-    if !lock.is_file() || lock.canonicalize()? != lock {
-        return Ok(false);
-    }
-    let file = fs::OpenOptions::new().read(true).write(true).open(lock)?;
-    if file.try_lock().is_err() {
-        return Ok(false);
-    }
-    let paths = CACHE.map(|name| base.join(name));
-    for path in &paths {
-        if path.try_exists()?
-            && (!path.is_dir() || path.canonicalize()? != *path || !idle(path, age))
-        {
-            return Ok(false);
+    let head = git::head(path, branch)?;
+    let tmp = tempfile::tempdir()?;
+    let index = tmp.path().join("index");
+    git::run(path, Some(&index), &["read-tree", &head], "")?;
+    git::run(path, Some(&index), &["add", "-A"], "")?;
+    let tree = git::run(path, Some(&index), &["write-tree"], "")?;
+    let args = [
+        "-c",
+        "user.name=Stoke",
+        "-c",
+        "user.email=stoke@localhost",
+        "commit-tree",
+        tree.trim(),
+        "-p",
+        &head,
+        "-m",
+        branch,
+    ];
+    let commit = git::git(repo, &args)?;
+    git::git(repo, &["update-ref", &saved, commit.trim()])?;
+    Ok(())
+}
+
+fn expire(repo: &Path, keep: chrono::Duration) -> Result<()> {
+    let format = "--format=%(committerdate:unix) %(refname)";
+    let list = git::git(repo, &["for-each-ref", format, "refs/stoke/saved"])?;
+    let end = (Utc::now() - keep).timestamp();
+    for (date, name) in list.lines().filter_map(|line| line.split_once(' ')) {
+        if date.parse().is_ok_and(|date: i64| date <= end) {
+            git::git(repo, &["update-ref", "-d", name])?;
         }
     }
-    let relative = format!("target/{profile}/");
-    if git::git(dir, &["check-ignore", "--", &relative]).is_err()
-        || !git::git(dir, &["ls-files", "--", &relative])?.is_empty()
-        || git::git(dir, &["symbolic-ref", "--quiet", "HEAD"])?.trim()
-            != format!("refs/heads/{branch}")
-    {
-        return Ok(false);
-    }
-    for path in paths {
-        if path.is_dir() {
-            fs::remove_dir_all(path)?;
-        }
-    }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -162,74 +221,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sweeps_only_idle_ignored_stoke_builds() -> Result<()> {
+    fn deletes_what_no_open_card_needs() -> Result<()> {
         let repo = tempfile::tempdir()?;
         let root = tempfile::tempdir()?;
-        let git_at = |path: &Path, args: &[&str]| git::git(path, args);
-        git_at(repo.path(), &["init", "-b", "main"])?;
-        fs::write(repo.path().join(".gitignore"), "/target/\n")?;
-        git_at(repo.path(), &["add", ".gitignore"])?;
-        git_at(
-            repo.path(),
-            &[
-                "-c",
-                "user.name=test",
-                "-c",
-                "user.email=test@example.org",
-                "commit",
-                "-m",
-                "base",
-            ],
-        )?;
+        let repo = repo.path();
+        git::git(repo, &["init", "-b", "main"])?;
+        fs::write(repo.join(".gitignore"), "/target/\n")?;
+        git::git(repo, &["add", ".gitignore"])?;
+        let user = ["-c", "user.name=test", "-c", "user.email=test@example.org"];
+        git::git(repo, &[&user[..], &["commit", "-m", "base"]].concat())?;
         let id = nonce();
         let branch = format!("stoke/run-{id}");
-        let dir = root
-            .path()
-            .join("demo")
-            .join(format!("stoke-run-{}-abcdef", &id[..13]));
-        git_at(
-            repo.path(),
-            &["worktree", "add", "-b", &branch, dir.to_str().unwrap()],
-        )?;
-        let base = dir.join("target/debug");
-        for name in CACHE {
-            fs::create_dir_all(base.join(name))?;
-        }
-        let tag = dir.join("target/CACHEDIR.TAG");
-        let lock = base.join(".cargo-lock");
-        fs::write(&lock, "")?;
-        fs::write(base.join("deps/output"), "build")?;
-        fs::write(base.join("app.exe"), "keep")?;
-        fs::write(dir.join("uncommitted"), "keep")?;
-        let scan = |age| sweep(repo.path(), root.path(), &|_| false, &|| true, age);
+        let name = format!("stoke-run-{}-abcdef", &id[..13]);
+        let dir = root.path().join("demo").join(name);
+        let path = dir.to_str().unwrap();
+        git::git(repo, &["worktree", "add", "-b", &branch, path])?;
+        fs::create_dir(dir.join("target"))?;
+        fs::write(dir.join("target/output"), "build")?;
+        fs::write(dir.join("unsaved"), "keep")?;
+        fs::create_dir(repo.join(".git/stoke-target-0"))?;
+        let sweep = |needed: bool, age| {
+            let mut found = Vec::new();
+            let mut act = |g: Garbage| {
+                let done = match &g.branch {
+                    Some(branch) => retire(repo, &g.path, branch).is_ok(),
+                    None => remove(&g.path).is_ok(),
+                };
+                found.push((g.path.file_name().unwrap().to_str().unwrap().to_owned(), done));
+            };
+            sweep(repo, root.path(), &|_| needed, &|| true, age, &mut act).map(|()| found)
+        };
         let now = Duration::ZERO;
-        assert_eq!(scan(now)?, 0);
-        fs::write(tag, "Signature: 8a477f597d28d172789f06886806bc55\n")?;
-        assert_eq!(scan(IDLE)?, 0);
-        assert_eq!(
-            sweep(repo.path(), root.path(), &|b| b == branch, &|| true, now)?,
-            0
-        );
-        assert_eq!(
-            sweep(repo.path(), repo.path(), &|_| false, &|| true, now)?,
-            0
-        );
-        git_at(repo.path(), &["worktree", "lock", dir.to_str().unwrap()])?;
-        assert_eq!(scan(now)?, 0);
-        git_at(repo.path(), &["worktree", "unlock", dir.to_str().unwrap()])?;
-        let held = fs::File::open(lock)?;
-        held.try_lock()?;
-        assert_eq!(scan(now)?, 0);
-        drop(held);
-        git_at(&dir, &["add", "-f", "target/debug/deps/output"])?;
-        assert_eq!(scan(now)?, 0);
-        git_at(&dir, &["reset", "--", "target/debug/deps/output"])?;
-        assert!(base.join("deps/output").is_file());
-        assert_eq!(scan(now)?, 1);
-        assert_eq!(scan(now)?, 0);
-        assert!(CACHE.iter().all(|name| !base.join(name).exists()));
-        assert!(base.join("app.exe").is_file());
-        assert!(dir.join("uncommitted").is_file());
+        let one = |name: &str, done| vec![(name.to_owned(), done)];
+        // Used today. Only the old build folder goes.
+        assert_eq!(sweep(false, DAY)?, one("stoke-target-0", true));
+        git::git(repo, &["worktree", "lock", path])?;
+        assert_eq!(sweep(false, now)?, []);
+        git::git(repo, &["worktree", "unlock", path])?;
+        // An open card keeps its checkout, but not the build in it.
+        assert_eq!(sweep(true, now)?, one("target", true));
+        assert_eq!(sweep(true, now)?, []);
+        assert!(dir.join("unsaved").is_file());
+        let folder = dir.file_name().unwrap().to_str().unwrap();
+        if cfg!(windows) {
+            let open = fs::File::open(dir.join("unsaved"))?;
+            assert_eq!(sweep(false, now)?, one(folder, false));
+            assert!(dir.join("unsaved").is_file());
+            drop(open);
+        }
+        // Stoke ended while it deleted the folder.
+        save(repo, &dir, &branch)?;
+        let gone = dir.with_extension("gone");
+        fs::rename(&dir, &gone)?;
+        fs::remove_file(gone.join("unsaved"))?;
+        assert_eq!(sweep(false, now)?, one(folder, true));
+        assert_eq!(sweep(false, now)?, []);
+        assert_eq!(fs::read_dir(dir.parent().unwrap())?.count(), 0);
+        assert!(git::git(repo, &["branch", "--list", &branch])?.is_empty());
+        let saved = format!("refs/stoke/saved/{id}");
+        let file = format!("{saved}:unsaved");
+        assert_eq!(git::git(repo, &["show", &file])?, "keep");
+        expire(repo, KEEP)?;
+        assert_eq!(git::git(repo, &["show", &file])?, "keep");
+        expire(repo, chrono::Duration::zero())?;
+        assert!(git::git(repo, &["show-ref"])?.lines().all(|l| !l.ends_with(&saved)));
         Ok(())
     }
 }

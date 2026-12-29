@@ -277,7 +277,82 @@ pub fn feature_checks(
         if !manual && (!affected.is_empty() || paths.iter().all(|p| p.starts_with("scripts/"))) {
             suites.remove(0);
         }
-        suites.extend(affected.into_iter().map(|name| cargo(name)));
+        let shared_infra = paths.iter().any(|p| crate::git::is_shared_infra(p));
+        // Full workspace checks already run on main after merge (health.rs).
+        // For self-contained Rust feature cards with new integration tests,
+        // run those tests, --lib (when src/ changed), and up to 3 matching
+        // sibling test binaries instead of recompiling/running all 70 suites.
+        if !manual && rust_test && !shared_infra && !affected.is_empty() {
+            let mut seen_tests: std::collections::BTreeSet<String> = tests
+                .iter()
+                .filter_map(|(argv, _)| {
+                    argv.windows(2)
+                        .find(|w| w[0] == "--test")
+                        .map(|w| w[1].clone())
+                })
+                .collect();
+            for name in &affected {
+                let Some((root, _)) = packages.unwrap().iter().find(|(_, n)| n == *name) else {
+                    continue;
+                };
+                let src_touched = paths.iter().any(|p| {
+                    let rel = Path::new(p).strip_prefix(root).ok();
+                    rel.is_some_and(|r| r.starts_with("src"))
+                });
+                if src_touched {
+                    let mut lib_cmd = cargo(name);
+                    lib_cmd.push("--lib".into());
+                    suites.push(lib_cmd);
+                }
+                let mut stems = Vec::new();
+                for p in paths {
+                    let Ok(rel) = Path::new(p).strip_prefix(root) else {
+                        continue;
+                    };
+                    if rel.starts_with("tests") {
+                        continue;
+                    }
+                    if let Some(stem) = rel.file_stem().and_then(|s| s.to_str())
+                        && !stem.is_empty()
+                        && !matches!(stem, "lib" | "main" | "mod")
+                    {
+                        stems.push(stem.to_ascii_lowercase());
+                    }
+                }
+                let tests_dir = dir.join(root).join("tests");
+                if !stems.is_empty()
+                    && let Ok(entries) = fs::read_dir(&tests_dir)
+                {
+                    let mut siblings: Vec<String> = entries
+                        .filter_map(|e| e.ok())
+                        .filter_map(|e| {
+                            let p = e.path();
+                            if p.extension().and_then(|x| x.to_str()) != Some("rs") {
+                                return None;
+                            }
+                            let stem = p.file_stem()?.to_str()?;
+                            if stem.starts_with("stoke_bench_") || seen_tests.contains(stem) {
+                                return None;
+                            }
+                            let low = stem.to_ascii_lowercase();
+                            stems
+                                .iter()
+                                .any(|s| low == *s || low.starts_with(&format!("{s}_")))
+                                .then(|| stem.to_owned())
+                        })
+                        .collect();
+                    siblings.sort();
+                    for stem in siblings.into_iter().take(3) {
+                        seen_tests.insert(stem.clone());
+                        let mut args = cargo(name);
+                        args.extend(["--test".into(), stem]);
+                        suites.push(args);
+                    }
+                }
+            }
+        } else {
+            suites.extend(affected.into_iter().map(|name| cargo(name)));
+        }
     }
     Ok(FeatureChecks { suites, tests })
 }
@@ -380,6 +455,43 @@ mod tests {
         assert_eq!(all, vec![vec!["cargo", "test", "--workspace"]]);
         let none = milestone_checks(root, &[])?;
         assert_eq!(none, vec![vec!["cargo", "test", "--workspace"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn feature_checks_narrow_single_package_to_targeted_tests() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::create_dir_all(root.join("src"))?;
+        fs::create_dir_all(root.join("tests"))?;
+        fs::write(root.join("Cargo.toml"), "[package]\nname='demo'\nversion='0.1.0'\nedition='2024'\n")?;
+        fs::write(root.join("Cargo.lock"), "")?;
+        fs::write(root.join("src/vu1.rs"), "pub fn run() {}\n")?;
+        fs::write(root.join("tests/vu1_new.rs"), "#[test]\nfn ok() { assert_eq!(1, 1); }\n")?;
+        fs::write(root.join("tests/vu1_a.rs"), "#[test]\nfn a() {}\n")?;
+        fs::write(root.join("tests/vu1_b.rs"), "#[test]\nfn b() {}\n")?;
+        fs::write(root.join("tests/vu1_c.rs"), "#[test]\nfn c() {}\n")?;
+        fs::write(root.join("tests/vu1_d.rs"), "#[test]\nfn d() {}\n")?;
+        fs::write(root.join("tests/unrelated.rs"), "#[test]\nfn u() {}\n")?;
+        let pkgs = vec![(PathBuf::new(), "demo".to_owned())];
+        let paths = vec!["src/vu1.rs".to_owned(), "tests/vu1_new.rs".to_owned()];
+        let plan = feature_checks(root, &paths, checks(root)?, Some(&pkgs))?;
+        assert!(!plan.suites.iter().any(|s| s == &["cargo", "test", "-p", "demo", "--locked"]));
+        assert!(plan.suites.iter().any(|s| s == &["cargo", "test", "-p", "demo", "--locked", "--lib"]));
+        assert_eq!(
+            plan.suites
+                .iter()
+                .filter(|s| s.windows(2).any(|w| w[0] == "--test"))
+                .count(),
+            3
+        );
+        assert!(plan.tests.iter().any(|(a, _)| a == &["cargo", "test", "-p", "demo", "--locked", "--test", "vu1_new"]));
+        assert!(!plan.suites.iter().any(|s| s.iter().any(|a| a == "unrelated")));
+
+        // Shared manifest edits still fall back to the full package suite.
+        let wide = vec!["Cargo.toml".to_owned(), "tests/vu1_new.rs".to_owned()];
+        let wide_plan = feature_checks(root, &wide, checks(root)?, Some(&pkgs))?;
+        assert!(wide_plan.suites.iter().any(|s| s == &["cargo", "test", "-p", "demo", "--locked"]));
         Ok(())
     }
 }

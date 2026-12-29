@@ -127,10 +127,10 @@ index 00000000..d7a34f53
 +});
 diff --git a/apps/server/stoke.mjs b/apps/server/stoke.mjs
 new file mode 100644
-index 00000000..75dfbfaa
+index 00000000..1526d1aa
 --- /dev/null
 +++ b/apps/server/stoke.mjs
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,227 @@
 +// Single-request host client. Use T3's short-lived local CLI session, never an agent's credentials.
 +import * as NodeFS from "node:fs";
 +import { launchMessage } from "./stoke-prompt.mjs";
@@ -303,10 +303,11 @@ index 00000000..75dfbfaa
 +      { threadId, limit: 1, runLimit: 1, ...(readFinal ? { view: "messages", maxCharsPerItem: 20000 } : {}) },
 +      OrchestratorMcpThreadReadResult,
 +    );
-+    if (plainJson && (result.runId !== runId || thread.threadId !== threadId))
++    if (plainJson && thread.threadId !== threadId)
 +      return yield* Effect.fail(new Error("Unexpected Stoke result owner"));
++    // After a restart T3 continues a run as a new one and answers with its ID.
 +    const output = result.output ??
-+      (readFinal ? finalJson(thread, items[0], result.resultRun?.runId ?? runId) : null);
++      (readFinal ? finalJson(thread, items[0], result.resultRun?.runId ?? result.runId) : null);
 +    // Keep completed background chats in the collapsed Done shelf. Inbox links
 +    // still work, and a failed organization request must never lose a result.
 +    if (
@@ -314,7 +315,7 @@ index 00000000..75dfbfaa
 +      result.status === "completed" &&
 +      !result.timedOut &&
 +      thread.threadId === threadId &&
-+      thread.latestRunId === (result.resultRun?.runId ?? runId) &&
++      thread.latestRunId === (result.resultRun?.runId ?? result.runId) &&
 +      output != null &&
 +      thread.status === "completed" &&
 +      thread.activeRunId === null &&
@@ -392,6 +393,27 @@ index 2ed4e087..1d99d2f9 100644
            </SidebarGroup>
          }
        >
+diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+index 210c56e4..f5c549b7 100644
+--- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
++++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+@@ -13,6 +13,7 @@ import { T, useGT, useMessages } from "gt-react";
+ import { use, useState } from "react";
+ import { type ChatMessage } from "../../types";
+ import ChatMarkdown from "../ChatMarkdown";
++import { AssistantMarkdown } from "~/projectExtensions/stoke/ImplementerReport";
+ import { GitForkIcon, ReplyIcon } from "lucide-react";
+ import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
+ import { responseContextRecord } from "~/lib/composerContextRecords";
+@@ -69,7 +70,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
+             request={ctx.citationRequest}
+             listRef={ctx.listRef}
+           >
+-            <ChatMarkdown
++            <AssistantMarkdown
+               text={messageText}
+               renderInsights
+               previewMarkdownFences
 diff --git a/apps/web/src/components/sidebar/mainAppLocation.ts b/apps/web/src/components/sidebar/mainAppLocation.ts
 index f5309e68..84562778 100644
 --- a/apps/web/src/components/sidebar/mainAppLocation.ts
@@ -438,6 +460,7 @@ index 00000000..e13f3146
 +}
 diff --git a/apps/web/src/projectExtensions/registry.ts b/apps/web/src/projectExtensions/registry.ts
 new file mode 100644
+index 00000000..59ccbd20
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/registry.ts
 @@ -0,0 +1,29 @@
@@ -472,6 +495,7 @@ new file mode 100644
 +];
 diff --git a/apps/web/src/projectExtensions/stoke/Board.tsx b/apps/web/src/projectExtensions/stoke/Board.tsx
 new file mode 100644
+index 00000000..3699aa37
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/Board.tsx
 @@ -0,0 +1,1378 @@
@@ -1853,11 +1877,151 @@ new file mode 100644
 +    </div>
 +  );
 +}
+diff --git a/apps/web/src/projectExtensions/stoke/ImplementerReport.browser.test.tsx b/apps/web/src/projectExtensions/stoke/ImplementerReport.browser.test.tsx
+new file mode 100644
+index 00000000..e87fcb90
+--- /dev/null
++++ b/apps/web/src/projectExtensions/stoke/ImplementerReport.browser.test.tsx
+@@ -0,0 +1,29 @@
++import { expect, it } from "vite-plus/test";
++import { userEvent } from "vite-plus/test/browser";
++
++import { render } from "../../../test/render";
++import { AssistantMarkdown } from "./ImplementerReport";
++
++const report = {
++  status: "fixed",
++  scope: "matched",
++  scope_evidence: "Ran the loop test on both branches.",
++  summary: "Cause: a stale handle.\n\nFix: read it again.",
++  brief: { issue: "Loop reuses a handle", fix: "Read it each turn", verification: "8 tests pass" },
++};
++
++it("lays out a finished report and leaves every other message as markdown", async () => {
++  await using screen = await render(
++    <AssistantMarkdown cwd={undefined} text={`\n${JSON.stringify(report)}\n`} />,
++  );
++  await expect.element(screen.getByText("Loop reuses a handle")).toBeVisible();
++  expect(screen.container.textContent).not.toContain("scope_evidence");
++  await userEvent.click(screen.getByRole("button", { name: "Summary" }));
++  await expect.element(screen.getByText("Fix: read it again.")).toBeVisible();
++
++  const cutOff = JSON.stringify(report).slice(0, -1);
++  for (const text of [cutOff, '{"status":"fixed"}', "Plain answer"]) {
++    await screen.rerender(<AssistantMarkdown cwd={undefined} text={text} />);
++    await expect.element(screen.getByText(text)).toBeVisible();
++  }
++});
+diff --git a/apps/web/src/projectExtensions/stoke/ImplementerReport.tsx b/apps/web/src/projectExtensions/stoke/ImplementerReport.tsx
+new file mode 100644
+index 00000000..5566570f
+--- /dev/null
++++ b/apps/web/src/projectExtensions/stoke/ImplementerReport.tsx
+@@ -0,0 +1,98 @@
++import * as Option from "effect/Option";
++import * as Schema from "effect/Schema";
++import { T } from "gt-react";
++import type { ComponentProps, ReactNode } from "react";
++
++import ChatMarkdown from "~/components/ChatMarkdown";
++import { MarkdownDetails } from "~/components/chat/MarkdownDetails";
++import { Badge } from "~/components/ui/badge";
++
++// The final message Stoke asks every implementer for (src/agents.rs `assignment`).
++const Report = Schema.Struct({
++  status: Schema.Literals(["fixed", "clear", "blocked"]),
++  scope_evidence: Schema.String,
++  summary: Schema.String,
++  brief: Schema.Struct({
++    issue: Schema.String,
++    fix: Schema.String,
++    verification: Schema.String,
++  }),
++  acceptance_evidence: Schema.optional(Schema.Array(Schema.String)),
++});
++const decodeReport = Schema.decodeUnknownOption(Schema.fromJsonString(Report));
++
++function readReport(text: string) {
++  return text.trimStart().startsWith("{") ? Option.getOrNull(decodeReport(text)) : null;
++}
++
++export function BriefRow({ label, children }: { label: ReactNode; children: ReactNode }) {
++  return (
++    <div className="grid min-w-0 items-baseline gap-x-4 gap-y-0.5 @md:grid-cols-[5rem_minmax(0,1fr)]">
++      <dt className="text-xs text-muted-foreground">{label}</dt>
++      <dd className="min-w-0 wrap-anywhere select-text">{children}</dd>
++    </div>
++  );
++}
++
++function StatusBadge({ status }: { status: typeof Report.Type.status }) {
++  switch (status) {
++    case "fixed":
++      return (
++        <Badge variant="success">
++          <T>Fixed</T>
++        </Badge>
++      );
++    case "clear":
++      return (
++        <Badge variant="secondary">
++          <T>No change needed</T>
++        </Badge>
++      );
++    case "blocked":
++      return (
++        <Badge variant="warning">
++          <T>Blocked</T>
++        </Badge>
++      );
++  }
++}
++
++/** An assistant message, with an implementer's JSON report laid out for reading. */
++export function AssistantMarkdown(props: ComponentProps<typeof ChatMarkdown>) {
++  const report = props.isStreaming ? null : readReport(props.text);
++  if (!report) return <ChatMarkdown {...props} />;
++
++  const { status, brief } = report;
++  return (
++    <div>
++      <StatusBadge status={status} />
++      <dl className="@container my-3 space-y-2.5 text-sm leading-5">
++        <BriefRow label={<T>Issue</T>}>{brief.issue}</BriefRow>
++        <BriefRow label={status === "fixed" ? <T>Fix</T> : <T>Result</T>}>{brief.fix}</BriefRow>
++        <BriefRow label={<T>Verification</T>}>{brief.verification}</BriefRow>
++      </dl>
++      {/* A blocked summary leads with what the implementer needs to continue. */}
++      <MarkdownDetails open={status === "blocked"}>
++        <summary>
++          <T>Summary</T>
++        </summary>
++        <ChatMarkdown {...props} text={report.summary} />
++      </MarkdownDetails>
++      <MarkdownDetails>
++        <summary>
++          <T>Evidence</T>
++        </summary>
++        <ChatMarkdown {...props} text={report.scope_evidence} />
++        {report.acceptance_evidence?.length ? (
++          <ol className="mt-3 list-decimal space-y-2 ps-5 marker:text-muted-foreground">
++            {report.acceptance_evidence.map((evidence) => (
++              <li key={evidence}>
++                <ChatMarkdown {...props} text={evidence} />
++              </li>
++            ))}
++          </ol>
++        ) : null}
++      </MarkdownDetails>
++    </div>
++  );
++}
 diff --git a/apps/web/src/projectExtensions/stoke/StokeInbox.tsx b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
 new file mode 100644
+index 00000000..113a2c95
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/StokeInbox.tsx
-@@ -0,0 +1,2371 @@
+@@ -0,0 +1,2363 @@
 +import {
 +  buildProjectGroups,
 +  groupIconFallbacks,
@@ -1948,6 +2112,7 @@ new file mode 100644
 +  shortActor,
 +  useNowSecond,
 +} from "./Board";
++import { BriefRow } from "./ImplementerReport";
 +import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "~/components/ui/collapsible";
 +import {
 +  Empty,
@@ -2719,15 +2884,6 @@ new file mode 100644
 +          ))}
 +        </ul>
 +      ) : null}
-+    </div>
-+  );
-+}
-+
-+function BriefRow({ label, children }: { label: ReactNode; children: ReactNode }) {
-+  return (
-+    <div className="grid min-w-0 items-baseline gap-x-4 gap-y-0.5 @md:grid-cols-[5rem_minmax(0,1fr)]">
-+      <dt className="text-xs text-muted-foreground">{label}</dt>
-+      <dd className="min-w-0 wrap-anywhere select-text">{children}</dd>
 +    </div>
 +  );
 +}
@@ -4231,6 +4387,7 @@ new file mode 100644
 +}
 diff --git a/apps/web/src/projectExtensions/stoke/history.ts b/apps/web/src/projectExtensions/stoke/history.ts
 new file mode 100644
+index 00000000..43dbad0b
 --- /dev/null
 +++ b/apps/web/src/projectExtensions/stoke/history.ts
 @@ -0,0 +1,323 @@
@@ -4662,6 +4819,7 @@ index adae0ab0..aa919326 100644
  }
 diff --git a/apps/web/src/routes/_chat.extensions.$extensionId.tsx b/apps/web/src/routes/_chat.extensions.$extensionId.tsx
 new file mode 100644
+index 00000000..42995a86
 --- /dev/null
 +++ b/apps/web/src/routes/_chat.extensions.$extensionId.tsx
 @@ -0,0 +1,41 @@

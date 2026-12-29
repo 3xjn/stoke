@@ -13,7 +13,7 @@ use std::{
 pub const GEMINI: &str = "gemini-helium-high";
 pub const SONNET: &str = "claude-sonnet-5-5";
 pub const CLAUDE: &str = "claude-opus-5-5";
-const MAX_REPLY: u64 = 16 * 1024;
+const MAX_REPLY: u64 = 64 * 1024;
 
 /// Retrying the same task cannot make a different deliverable satisfy its scope.
 #[derive(Debug)]
@@ -168,6 +168,8 @@ pub(crate) fn run(cmd: &mut Command, name: &str, prompt: &str, timeout: Duration
         })
         .spawn()
         .with_context(|| format!("Could not start {name}. Check its local CLI installation."))?;
+    // The Windows entry point can spawn both Node and a native CLI.
+    let _job = crate::gate::Job::new(&child);
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -189,15 +191,6 @@ pub(crate) fn run(cmd: &mut Command, name: &str, prompt: &str, timeout: Duration
             return Ok(());
         }
         if start.elapsed() >= timeout {
-            // The Windows entry point can spawn both Node and a native CLI.
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                let _ = Command::new("taskkill.exe")
-                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                    .creation_flags(0x08000000)
-                    .output();
-            }
             let _ = child.kill();
             let _ = child.wait();
             bail!("{name} timed out after {} minutes", timeout.as_secs() / 60);
@@ -342,7 +335,7 @@ fn methods(available: &[String]) -> Result<String> {
 }
 
 const FEATURE_SCOPE: &str = "Use feature only for a new product capability, test tool, fixture or independent benchmark. A request to build a benchmark requires the actual runnable comparison. Never substitute a speedup, defect fix or changed benchmark gate. Speedups, optimizer discrepancies and validation bugs still require their dedicated checks where configured. If the task needs both a new capability and such changes, split it into separate single-purpose cards using check='split' when available (otherwise block and request separate cards).";
-const FEATURE_PATHS: &str = "Only edit ordinary product sources or add new tests, Rust examples or benches, fixtures (.json/.txt/.csv under fixtures, benches or benchmarks) and scripts/<name>.py. Document interfaces in source comments or a tested contract fixture. Standalone Markdown files are outside this policy. Preserve existing tests, benchmarks, scripts, fixtures and all verification gates. Never change manifests, dependencies, configuration, CI or generated files. Include new tests that execute and assert the requested behavior under the trusted project suite. For Rust include a NEW <package>/tests/<name>.rs with #[test] and assert!, assert_eq! or assert_ne!. For new Python scripts include NEW scripts/test_<name>.py with unittest.TestCase, def test_ methods and self.assert checks, runnable by unittest discovery from scripts.";
+const FEATURE_PATHS: &str = "Only edit ordinary product sources or add new tests, Rust examples or benches, fixtures (.json/.txt/.csv under fixtures, benches or benchmarks) and scripts/<name>.py. Document interfaces in source comments or a tested contract fixture. Standalone Markdown files are outside this policy. Preserve existing tests, benchmarks, scripts, fixtures and all verification gates — except when an existing tests/*.rs assertion directly asserts that the exact newly implemented capability is unsupported/unimplemented, in which case replace only that contradicted placeholder assertion in place (keep remaining unsupported coverage and pgo.rs intact). Never change manifests, dependencies, configuration, CI or generated files. Include new tests that execute and assert the requested behavior under the trusted project suite. For Rust include a NEW <package>/tests/<name>.rs with #[test] and assert!, assert_eq! or assert_ne!. For new Python scripts include NEW scripts/test_<name>.py with unittest.TestCase, def test_ methods and self.assert checks, runnable by unittest discovery from scripts. Keep new tests concise and targeted (aim for 50-150 lines covering core behavior and edge cases; avoid bloated standalone harnesses).";
 
 fn selection_rules(available: &[String]) -> String {
     let rules = if available.iter().any(|key| key == "project") {
@@ -366,7 +359,7 @@ fn selection_rules(available: &[String]) -> String {
     }
 }
 
-const KILN_BENCH: &str = "For new Kiln benchmarks that should join future performance checks, add crates/kiln-luau/tests/stoke_bench_<name>.rs (name uses lowercase ASCII letters, digits and underscores). Include a regular #[test] fn stoke_bench_inputs() with assertions. It writes target/stoke-bench/<stem>.luau starting with --!optimize 2 and a newline, with a factory returning a module as in pgo.rs and deterministic numeric module.tick(i), plus target/stoke-bench/<stem>.json with an independently derived array of 256 expected finite numbers for i=1..256. The stem includes stoke_bench_. Leave existing workloads unchanged. Include an assertion on the actual IR or emitted code showing that the intended path is exercised without instrumentation that defeats the case.";
+const KILN_BENCH: &str = "For new Kiln workloads whose results Stoke should check from now on, add crates/kiln-luau/tests/stoke_bench_<name>.rs (name uses lowercase ASCII letters, digits and underscores). Include a regular #[test] fn stoke_bench_inputs() with assertions. It writes target/stoke-bench/<stem>.luau starting with --!optimize 2 and a newline, with a factory returning a module as in pgo.rs and deterministic numeric module.tick(i), plus target/stoke-bench/<stem>.json with an independently derived array of 256 expected finite numbers for i=1..256. The stem includes stoke_bench_. Leave existing workloads unchanged. Include an assertion on the actual IR or emitted code showing that the intended path is exercised without instrumentation that defeats the case.";
 
 fn choose(value: &Value, available: &[String]) -> Result<String> {
     let method = field(value, "check", 40)?;
@@ -599,16 +592,71 @@ fn scan_actions(reply: Value, available: &[String]) -> Result<Vec<Value>> {
     let mut decisions = Vec::new();
     for task in tasks {
         if let Some(action) = discovery(task.clone(), available)? {
-            ensure!(
-                !decisions
-                    .iter()
-                    .any(|v: &Value| v["recovery_key"] == action["recovery_key"]),
-                "Duplicate discovery action"
-            );
+            let key = action["recovery_key"].as_str().unwrap_or("");
+            let title = action["title"].as_str().unwrap_or("").trim();
+            let dup = decisions.iter().any(|v: &Value| {
+                if !key.is_empty() {
+                    v["recovery_key"] == action["recovery_key"]
+                } else {
+                    v["recovery_key"] == ""
+                        && v["title"]
+                            .as_str()
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case(title))
+                }
+            });
+            ensure!(!dup, "Duplicate discovery action");
             decisions.push(action);
         }
     }
     Ok(decisions)
+}
+
+pub fn sanitize_probe(
+    dir: &Path,
+    goal: &str,
+    stage: &str,
+    summary: &str,
+    evidence: &str,
+    available: &[String],
+) -> Result<Option<Value>> {
+    let mut allowed = available.to_vec();
+    allowed.retain(|k| k != "lean");
+    if allowed.is_empty() {
+        return Ok(None);
+    }
+    let choices = methods(&allowed)?;
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["found", "title", "evidence", "check"],
+        "properties": {
+            "found": { "type": "boolean" },
+            "title": { "type": "string", "maxLength": 140 },
+            "evidence": { "type": "string", "minLength": 20, "maxLength": 3600 },
+            "check": { "type": "string", "enum": allowed }
+        }
+    });
+    let data = json!({
+        "project_goal": goal,
+        "probe_stage": stage,
+        "probe_summary": summary,
+        "private_trace": evidence
+    });
+    let prompt = format!(
+        "Read only local files in this public repository checkout. A private local verification probe just failed against this branch. Translate the single most concrete root-cause failure into ONE generic, self-contained engineering card for this public repository.\n\nSTRICT PRIVACY RULES:\n- NEVER mention any private/commercial product or game names, disc/ROM/ISO/archive/place filenames, absolute filesystem paths, user names, or proprietary strings from the trace.\n- Cite only generic behavior and public files/symbols verified inside this checkout, plus a synthetic unit/integration test plan.\n- If the failure is purely missing local harness wiring outside this repository (no public repo bug or missing capability), return found=false.\n\nChoose check from:\n{choices}\n\nData: {data}"
+    );
+    let reply = gemini_request(dir, &prompt, schema, true, 300, "Gemini probe")?;
+    if reply["found"] != true {
+        return Ok(None);
+    }
+    let check = choose(&reply, &allowed)?;
+    let title: String = field(&reply, "title", 180)?.chars().take(140).collect();
+    let pub_ev: String = field(&reply, "evidence", 4000)?.chars().take(3600).collect();
+    Ok(Some(json!({
+        "title": title,
+        "evidence": pub_ev,
+        "check": check
+    })))
 }
 
 pub fn discover(
@@ -999,7 +1047,7 @@ Only replace provably stale assertions on optimized IR or emitted code, in place
 Verify every acceptance criterion against the original card. If the plan misses the requested outcome, stop and return blocked. For fixed or clear supply acceptance_evidence in the same order, exactly one distinct string per criterion (aim for 100-250 characters each, hard limits 20-500 after trimming), naming the actual test, input and observed result. For blocked return an empty array. Run the relevant tests and demonstrate the requested capability."#
         )
     } else if policy.focus == "project" {
-        r#"Inspect the local project layout, manifests, existing tests and any .stoke.json to identify the language and relevant checks. Add a focused regression test in the project's existing style. Only add or edit ordinary source and test files. Do not delete files, change config, scripts that run checks, dependencies, generated files, or existing test expectations.
+        r#"Inspect the local project layout, manifests, existing tests and any .stoke.json to identify the language and relevant checks. Add a focused regression test in the project's existing style (aim for 50-150 lines, reusing existing helpers). Only add or edit ordinary source and test files. Do not delete files, change config, scripts that run checks, dependencies, generated files, or existing test expectations.
 Run the relevant local tests before and after the fix when available. Do not install missing dependencies. If a local prerequisite is unavailable, describe the gap accurately so Stoke can independently verify the patch in a clean checkout."#.to_owned()
     } else {
         let packages = policy.packages.join(", ");
@@ -1008,7 +1056,7 @@ Run the relevant local tests before and after the fix when available. Do not ins
             r#"Make only minimal Rust edits under src/ and tests/ of these Kiln crates: {packages}.
 Preserve existing coverage and leave tests/pgo.rs and benchmark tooling unchanged.
 For a differential fix include a new regression in a crates/kiln-luau/tests/*.rs integration test that builds on the original branch and fails at runtime there.
-Stoke runs the full benchmarks independently. For optional benchmark inputs use cargo test --locked -p kiln-luau --test pgo pgo_bench_inputs -- --ignored
+Stoke measures speed itself, in the real game. Never measure it in Lune, which is another runtime than Roblox.
 Run cargo test --locked -p {tests}. Return fixed only on verified success."#
         )
     };
@@ -1241,9 +1289,9 @@ pub fn review(
     } else if policy.focus == "feature" && !policy.wave_scope.is_empty() {
         "Return OUT_OF_SCOPE for a replaced workload, changed verification gate or out-of-scope edit. For planned rolling-wave roadmap cards, accept planned codegen/runtime optimizations, refactors, bug fixes, and wave-scoped documentation, screenshots/media, or compiled/binary fixtures explicitly listed in rolling_wave.scope when they directly satisfy the card's acceptance criteria. If rolling_wave.scope explicitly includes a modified existing test file, accept edits to that test only when updating assertions that previously required the newly implemented feature to be unsupported or unimplemented, and reject any weakened regression coverage. For benchmark work verify comparable workloads and independent expected results. Verify each acceptance criterion independently from the patch, tests and observed results. Reject if any criterion is unmet, the plan omits requested behavior or the evidence relies solely on worker claims."
     } else if policy.focus == "feature" {
-        "Return OUT_OF_SCOPE for a speedup, defect fix, replaced workload or changed verification gate. Require actual new functionality and new tests with meaningful assertions. If rolling_wave.scope explicitly includes a modified existing test file, accept edits to that test only when updating assertions that previously required the newly implemented feature to be unsupported or unimplemented, and reject any weakened regression coverage. For benchmark work verify comparable workloads and independent expected results. Verify each acceptance criterion independently from the patch, tests and observed results. Reject if any criterion is unmet, the plan omits requested behavior or the evidence relies solely on worker claims."
+        "Return OUT_OF_SCOPE for a speedup, defect fix, replaced workload or changed verification gate. Require actual new functionality and meaningful tests. If an existing tests/*.rs file is modified to replace a placeholder assertion that previously required the newly implemented feature to return an unsupported/unimplemented error, accept that edit only when remaining regression and unsupported coverage stays intact; reject any weakened regression coverage. For benchmark work verify comparable workloads and independent expected results. Verify each acceptance criterion independently from the patch, tests and observed results. Reject if any criterion is unmet, the plan omits requested behavior or the evidence relies solely on worker claims."
     } else if policy.focus == "project" {
-        "Require focused regression coverage for the reported behavior and before/after measurements for any speed claim. Check that the project's actual test commands exercise the fix. Reject changes that bypass checks or modify build machinery."
+        "Require focused regression coverage for the reported behavior and before/after measurements for any speed claim. Check that the project's actual test commands exercise the fix. Reject changes that bypass checks or modify build machinery. If the card itself is a repair of failing checks on the branch, the failing check is the regression coverage, and correcting an existing assertion is in scope only when the card's conditions are met: the current source shows the behavior changed on purpose and equivalent coverage remains."
     } else {
         "A Kiln speed claim requires a measured gain, optimizer discrepancies require a differential regression, and validation defects need a reproducer. Check that the patch never special cases benchmark data."
     };
@@ -1638,6 +1686,17 @@ mod tests {
             2
         );
         assert!(scan_actions(json!({"tasks":[retry,retry]}), &available).is_err());
+        let new_a = json!({"found":true,"title":"First new gap","check":"feature",
+            "action":"new","recovery_key":"","evidence":"Missing helper in src/a.rs."});
+        let new_b = json!({"found":true,"title":"Second new gap","check":"feature",
+            "action":"new","recovery_key":"","evidence":"Missing helper in src/b.rs."});
+        assert_eq!(
+            scan_actions(json!({"tasks":[new_a.clone(), new_b]}), &available)?.len(),
+            2
+        );
+        let mut new_a_dup = new_a.clone();
+        new_a_dup["title"] = " first new gap ".into();
+        assert!(scan_actions(json!({"tasks":[new_a, new_a_dup]}), &available).is_err());
         assert!(scan_actions(json!({"tasks":[]}), &available)?.is_empty());
         Ok(())
     }
